@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   Ban,
@@ -51,6 +51,7 @@ import { DishEditorModal, type DishFormPayload } from './DishEditorModal';
 import { DishImage } from './DishImage';
 import { QrCodeHub, type TableFormPayload } from './QrCodeHub';
 import { RapportZModal } from './RapportZModal';
+import { SalesAnalyticsChart } from './SalesAnalyticsChart';
 
 interface AdminDashboardViewProps {
   tab: AdminTab;
@@ -178,6 +179,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [restWifi, setRestWifi] = useState(settings.wifiName || '');
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (savingSettings) return;
+    setRestName(settings.restaurantName);
+    setRestCurrency(settings.currency || 'XOF');
+    setRestTax(String(settings.taxRate ?? 0));
+    setRestAddress(settings.address || '');
+    setRestWifi(settings.wifiName || '');
+  }, [
+    settings.restaurantName,
+    settings.currency,
+    settings.taxRate,
+    settings.address,
+    settings.wifiName,
+    savingSettings,
+  ]);
 
   // PIN updater state
   const [adminPinInput, setAdminPinInput] = useState('');
@@ -547,6 +564,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </p>
             </div>
           </div>
+
+          <SalesAnalyticsChart invoices={invoices} currency={currency} />
 
           {orderNotice && (
             <div

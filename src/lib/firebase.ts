@@ -1,6 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import {
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -74,6 +75,14 @@ export async function testConnection(): Promise<boolean> {
     }
     // Permission denied on test/connection simply means the server responded.
     return true;
+  }
+}
+
+export async function reconnectFirestore(): Promise<void> {
+  try {
+    await enableNetwork(db);
+  } catch (err) {
+    console.warn('Firestore reconnect skipped:', err);
   }
 }
 

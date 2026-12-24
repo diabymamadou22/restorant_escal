@@ -43,6 +43,7 @@ import {
   db,
   handleFirestoreError,
   OperationType,
+  reconnectFirestore,
   sanitizeId,
   testConnection,
 } from './lib/firebase';
@@ -175,6 +176,11 @@ function RestaurantApp() {
 
   useEffect(() => {
     testConnection();
+    const handleOnline = () => {
+      void reconnectFirestore();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
   }, []);
 
   // Unlock audio context on first tap/click so incoming order bells always ring
@@ -266,15 +272,12 @@ function RestaurantApp() {
         (snap) => {
           if (snap.exists()) {
             const raw = snap.data() as RestaurantSettings;
-            const userSavedCurrency =
-              typeof window !== 'undefined' &&
-              window.localStorage.getItem('tf_currency_explicit_v1') === '1';
             const isLegacySeedAddress = raw.address === '14 rue des Oliviers, Lyon';
             setSettings({
               ...DEFAULT_SETTINGS,
               ...raw,
               address: isLegacySeedAddress ? '' : raw.address || '',
-              currency: userSavedCurrency ? raw.currency || 'XOF' : 'XOF',
+              currency: raw.currency || 'XOF',
             });
           }
         },
@@ -470,16 +473,34 @@ function RestaurantApp() {
       void persistAppConfig({ categories: next });
       return next;
     });
+
+    const affectedItems = menuItems.filter(
+      (item) =>
+        getDishDisplayCategory(item, dishCategoryLabels).toLowerCase() ===
+        cat.label.toLowerCase()
+    );
+
     setDishCategoryLabels((prev) => {
       const next = { ...prev };
-      menuItems.forEach((item) => {
-        if (getDishDisplayCategory(item, prev).toLowerCase() === cat.label.toLowerCase()) {
-          next[item.id] = clean;
-          saveDishCategoryLabel(item.id, clean);
-        }
+      affectedItems.forEach((item) => {
+        next[item.id] = clean;
+        saveDishCategoryLabel(item.id, clean);
       });
       return next;
     });
+
+    if (affectedItems.length > 0) {
+      const batch = writeBatch(db);
+      affectedItems.forEach((item) => {
+        batch.update(doc(db, 'menuItems', item.id), {
+          category: clean,
+          updatedAt: serverTimestamp(),
+        });
+      });
+      void batch.commit().catch((err) => {
+        console.warn('Category rename sync warning:', err);
+      });
+    }
   };
 
   const handleDeleteCategory = (cat: CategoryItem) => {
@@ -974,13 +995,6 @@ function RestaurantApp() {
         ...patch,
         updatedAt: serverTimestamp(),
       });
-      if (patch.currency && typeof window !== 'undefined') {
-        try {
-          window.localStorage.setItem('tf_currency_explicit_v1', '1');
-        } catch {
-          // ignore
-        }
-      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'settings/main');
     }
