@@ -1,17 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BarChart3,
-  ChefHat,
+  ArrowLeft,
+  Bell,
+  BellOff,
+  BellRing,
   Lock,
   LogOut,
-  QrCode,
-  Receipt,
   ShoppingBag,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import {
   collection,
+  deleteDoc,
   doc,
   limit,
   onSnapshot,
@@ -19,18 +21,16 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
   where,
-  increment,
+  writeBatch,
 } from 'firebase/firestore';
 import type {
+  AccessRole,
   AdminTab,
   AppView,
-  DeliveryChannel,
+  BaseMenuCategory,
   DiningTable,
-  InventoryLog,
   Invoice,
-  LoyaltyCustomer,
   MenuItem,
   Order,
   OrderItem,
@@ -38,9 +38,6 @@ import type {
   OrderStatus,
   PaidMethod,
   RestaurantSettings,
-  Reward,
-  StaffMember,
-  StaffRole,
 } from './types';
 import {
   db,
@@ -49,28 +46,54 @@ import {
   sanitizeId,
   testConnection,
 } from './lib/firebase';
+import { DEFAULT_SETTINGS, formatMoney } from './lib/constants';
 import {
-  computeTier,
-  DEFAULT_SETTINGS,
-  STARTER_DELIVERY_CHANNELS,
-  STARTER_LOYALTY_CUSTOMERS,
-  STARTER_MENU_ITEMS,
-  STARTER_REWARDS,
-  STARTER_TABLES,
-} from './lib/constants';
-import { playKitchenChime, requestNotificationPermission, sendKitchenPushNotification } from './lib/notifications';
+  getBaseCategoryForLabel,
+  getDishDisplayCategory,
+  isBaseMenuCategory,
+  loadCategories,
+  loadDishCategoryLabels,
+  mergeCategoriesFromMenuItems,
+  saveCategories,
+  saveDishCategoryLabel,
+  type CategoryItem,
+} from './lib/categories';
+import {
+  playOrderAlertChime,
+  requestNotificationPermission,
+  sendOrderPushNotification,
+  unlockOrderAlertAudio,
+} from './lib/notifications';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { GuestMenuView } from './components/GuestMenuView';
 import { CashierView } from './components/CashierView';
-import { KitchenDisplayView } from './components/KitchenDisplayView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { ReceiptModal } from './components/ReceiptModal';
 import { PasscodeModal } from './components/PasscodeModal';
 import type { DishFormPayload } from './components/DishEditorModal';
+import type { TableFormPayload } from './components/QrCodeHub';
 import { makeDishImageRef, setCachedDishImage } from './lib/imageUtils';
+import {
+  ACCESS_ROLE_LABELS,
+  applySyncedRoleHashes,
+  getRoleHashes,
+  hashPasscode,
+} from './lib/passcodes';
+
+const HIDDEN_TABLES_KEY = 'tf_hidden_table_ids_v1';
+
+function loadHiddenTableIds(): string[] {
+  try {
+    if (typeof window === 'undefined') return [];
+    const raw = window.localStorage.getItem(HIDDEN_TABLES_KEY);
+    return raw ? (JSON.parse(raw) as string[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 function makeOrderNumber(): string {
   return `#${Math.floor(1000 + Math.random() * 8999)}`;
@@ -86,60 +109,108 @@ function makeInvoiceNumber(): string {
 
 function getInitialUrlParams() {
   if (typeof window === 'undefined') {
-    return { isMenuLink: false, tableId: null, tableName: null, mode: 'dinein' as const };
+    return { isMenuLink: false, tableId: null, tableName: null };
   }
   const params = new URLSearchParams(window.location.search);
   const isMenuLink = params.get('menu') === '1' || params.has('table');
+  const tableId = params.get('table');
   return {
     isMenuLink,
-    tableId: params.get('table'),
+    tableId,
     tableName: params.get('name'),
-    mode: params.get('mode') === 'delivery' ? ('delivery' as const) : ('dinein' as const),
   };
 }
 
 function RestaurantApp() {
   const urlInit = useMemo(() => getInitialUrlParams(), []);
 
-  const [staffUnlocked, setStaffUnlocked] = useState(false);
+  const [staffRole, setStaffRole] = useState<AccessRole | null>(null);
   const [showPasscodeModal, setShowPasscodeModal] = useState(false);
+  const [hiddenTableIds, setHiddenTableIds] = useState<string[]>(() => loadHiddenTableIds());
 
+  const staffUnlocked = staffRole !== null;
   const [view, setView] = useState<AppView>(urlInit.isMenuLink ? 'menu' : 'cashier');
-  const [adminTab, setAdminTab] = useState<AdminTab>('overview');
+  const [adminTab, setAdminTab] = useState<AdminTab>('orders');
   const [guestTableId, setGuestTableId] = useState<string | null>(urlInit.tableId);
   const [guestTableName, setGuestTableName] = useState<string | null>(urlInit.tableName);
-  const [guestMode, setGuestMode] = useState<'dinein' | 'delivery'>(urlInit.mode);
-  const [soundEnabled, setSoundEnabled] = useState(true);
-  const [seeding, setSeeding] = useState(false);
+  const [categories, setCategories] = useState<CategoryItem[]>(() => loadCategories());
+  const [dishCategoryLabels, setDishCategoryLabels] = useState<Record<string, string>>(() =>
+    loadDishCategoryLabels()
+  );
 
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [tables, setTables] = useState<DiningTable[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [customers, setCustomers] = useState<LoyaltyCustomer[]>([]);
-  const [rewards, setRewards] = useState<Reward[]>([]);
-  const [deliveryChannels, setDeliveryChannels] = useState<DeliveryChannel[]>([]);
-  const [staffMembers, setStaffMembers] = useState<StaffMember[]>([]);
-  const [inventoryLogs, setInventoryLogs] = useState<InventoryLog[]>([]);
   const [settings, setSettings] = useState<RestaurantSettings>(DEFAULT_SETTINGS);
   const [dataLoaded, setDataLoaded] = useState(false);
   const [receiptView, setReceiptView] = useState<{ invoice: Invoice; order?: Order } | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [newOrderAlert, setNewOrderAlert] = useState<{
+    orderId: string;
+    orderNumber: string;
+    tableLabel: string;
+    total: number;
+    count: number;
+  } | null>(null);
+  const [waiterCallAlert, setWaiterCallAlert] = useState<DiningTable | null>(null);
+  const [cloudConfigSynced, setCloudConfigSynced] = useState(false);
+  const soundEnabledRef = useRef(true);
+  soundEnabledRef.current = soundEnabled;
+  const currencyRef = useRef(settings.currency || 'XOF');
+  currencyRef.current = settings.currency || 'XOF';
+  const staffUnlockedRef = useRef(false);
+  staffUnlockedRef.current = staffUnlocked;
 
   const isOnline = useOnlineStatus();
   const knownOrderIdsRef = useRef<Set<string>>(new Set());
   const ordersHydratedRef = useRef(false);
+  const knownBillTableIdsRef = useRef<Set<string>>(new Set());
+  const tablesHydratedRef = useRef(false);
 
   useEffect(() => {
     testConnection();
   }, []);
 
-  const isAdmin = staffUnlocked;
-  const canAccessStaffData = staffUnlocked;
+  // Unlock audio context on first tap/click so incoming order bells always ring
+  useEffect(() => {
+    if (!staffUnlocked) return;
+    const handleUnlock = () => unlockOrderAlertAudio();
+    window.addEventListener('pointerdown', handleUnlock, { once: true });
+    return () => window.removeEventListener('pointerdown', handleUnlock);
+  }, [staffUnlocked]);
+
+  // Update browser tab title when pending orders exist for staff
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!staffUnlocked) {
+      document.title = settings.restaurantName || 'Menu';
+      return;
+    }
+    const pending = orders.filter((o) =>
+      ['new', 'preparing', 'ready', 'served'].includes(o.status)
+    ).length;
+    document.title =
+      pending > 0
+        ? `(${pending}) Nouvelle commande — ${settings.restaurantName}`
+        : settings.restaurantName;
+  }, [orders, staffUnlocked, settings.restaurantName]);
+
+  const isAdmin = staffRole === 'admin';
+  const visibleTables = useMemo(
+    () => tables.filter((t) => !hiddenTableIds.includes(t.id)),
+    [tables, hiddenTableIds]
+  );
+  const syncedCategories = useMemo(
+    () => mergeCategoriesFromMenuItems(categories, menuItems, dishCategoryLabels),
+    [categories, menuItems, dishCategoryLabels]
+  );
 
   useEffect(() => {
     const unsubs: Array<() => void> = [];
-    const menuQuery = staffUnlocked
-      ? query(collection(db, 'menuItems'), limit(120))
+    const menuQuery = isAdmin
+      ? query(collection(db, 'menuItems'), where('available', 'in', [true, false]), limit(120))
       : query(collection(db, 'menuItems'), where('available', '==', true), limit(120));
 
     unsubs.push(
@@ -158,9 +229,28 @@ function RestaurantApp() {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'diningTables'), limit(60)),
+        query(collection(db, 'diningTables'), where('status', 'in', ['free', 'occupied', 'bill']), limit(60)),
         (snap) => {
-          setTables(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DiningTable, 'id'>) })));
+          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DiningTable, 'id'>) }));
+          const currentBillIds = new Set(list.filter((t) => t.status === 'bill').map((t) => t.id));
+          if (tablesHydratedRef.current && staffUnlockedRef.current) {
+            const newCall = list.find(
+              (t) => t.status === 'bill' && !knownBillTableIdsRef.current.has(t.id)
+            );
+            if (newCall) {
+              if (soundEnabledRef.current) {
+                playOrderAlertChime();
+              }
+              sendOrderPushNotification(
+                'Appel serveur',
+                `${newCall.name} demande un serveur.`
+              );
+              setWaiterCallAlert(newCall);
+            }
+          }
+          knownBillTableIdsRef.current = currentBillIds;
+          tablesHydratedRef.current = true;
+          setTables(list);
         },
         (err) => console.warn('Tables listener error:', err.message)
       )
@@ -171,25 +261,68 @@ function RestaurantApp() {
         doc(db, 'settings', 'main'),
         (snap) => {
           if (snap.exists()) {
-            setSettings({ ...DEFAULT_SETTINGS, ...(snap.data() as RestaurantSettings) });
+            const raw = snap.data() as RestaurantSettings;
+            const userSavedCurrency =
+              typeof window !== 'undefined' &&
+              window.localStorage.getItem('tf_currency_explicit_v1') === '1';
+            const isLegacySeedAddress = raw.address === '14 rue des Oliviers, Lyon';
+            setSettings({
+              ...DEFAULT_SETTINGS,
+              ...raw,
+              address: isLegacySeedAddress ? '' : raw.address || '',
+              currency: userSavedCurrency ? raw.currency || 'XOF' : 'XOF',
+            });
           }
         },
         () => {}
       )
     );
 
+    // Optional multi-device sync doc (active once updated Firestore rules are deployed)
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'settings', 'app_config'),
+        (snap) => {
+          if (!snap.exists()) return;
+          const raw = snap.data() as {
+            categoriesJson?: string;
+            adminPinHash?: string;
+            cashierPinHash?: string;
+          };
+          setCloudConfigSynced(true);
+          if (raw.categoriesJson) {
+            try {
+              const parsed = JSON.parse(raw.categoriesJson) as CategoryItem[];
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                setCategories(parsed);
+                saveCategories(parsed);
+              }
+            } catch {
+              // ignore malformed json
+            }
+          }
+          if (raw.adminPinHash || raw.cashierPinHash) {
+            applySyncedRoleHashes({
+              adminPinHash: raw.adminPinHash,
+              cashierPinHash: raw.cashierPinHash,
+            });
+          }
+        },
+        () => {
+          setCloudConfigSynced(false);
+        }
+      )
+    );
+
     return () => unsubs.forEach((u) => u());
-  }, [staffUnlocked]);
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!staffUnlocked) {
       setOrders([]);
       setInvoices([]);
-      setCustomers([]);
-      setRewards([]);
-      setDeliveryChannels([]);
-      setStaffMembers([]);
-      setInventoryLogs([]);
+      setSyncError(null);
+      setNewOrderAlert(null);
       ordersHydratedRef.current = false;
       knownOrderIdsRef.current.clear();
       return;
@@ -197,169 +330,185 @@ function RestaurantApp() {
 
     const unsubscribers: Array<() => void> = [];
 
-    if (staffUnlocked) {
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'orders'), limit(160)),
-          (snap) => {
-            const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
-            if (ordersHydratedRef.current) {
-              list.forEach((o) => {
-                if (o.status === 'new' && !knownOrderIdsRef.current.has(o.id)) {
-                  if (soundEnabled) playKitchenChime();
-                  sendKitchenPushNotification(
-                    `Commande ${o.orderNumber}`,
-                    o.deliveryPlace || o.tableName || o.customerName || 'Caisse'
-                  );
-                }
-              });
+    const logListenerError = (err: Error, path: 'orders' | 'invoices') => {
+      console.error(
+        'Firestore Error:',
+        JSON.stringify({
+          error: err.message,
+          authMode: 'passcode',
+          operationType: OperationType.LIST,
+          path,
+        })
+      );
+      setSyncError(
+        path === 'orders'
+          ? 'Impossible de lire les commandes en direct (permissions Firestore insuffisantes).'
+          : 'Impossible de lire les reçus en direct (permissions Firestore insuffisantes).'
+      );
+    };
+
+    unsubscribers.push(
+      onSnapshot(
+        query(
+          collection(db, 'orders'),
+          where('status', 'in', ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled']),
+          limit(160)
+        ),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
+          if (ordersHydratedRef.current) {
+            const freshNewOrders = list.filter(
+              (o) =>
+                o.status === 'new' &&
+                o.createdBy !== 'staff-passcode' &&
+                !knownOrderIdsRef.current.has(o.id)
+            );
+            if (freshNewOrders.length > 0) {
+              const latest = freshNewOrders[0];
+              const tableLabel = latest.tableName || latest.deliveryPlace || 'Table';
+              if (soundEnabledRef.current) {
+                playOrderAlertChime();
+              }
+              sendOrderPushNotification(
+                `Nouvelle commande ${latest.orderNumber}`,
+                `${tableLabel} · ${formatMoney(latest.total, currencyRef.current)}`
+              );
+              setNewOrderAlert((prev) => ({
+                orderId: latest.id,
+                orderNumber: latest.orderNumber,
+                tableLabel,
+                total: latest.total,
+                count: (prev?.count || 0) + freshNewOrders.length,
+              }));
             }
-            knownOrderIdsRef.current = new Set(list.map((o) => o.id));
-            ordersHydratedRef.current = true;
-            setOrders(list);
-          },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'orders')
-        )
-      );
+          }
+          knownOrderIdsRef.current = new Set(list.map((o) => o.id));
+          ordersHydratedRef.current = true;
+          setOrders(list);
+          setSyncError(null);
+        },
+        (err) => logListenerError(err, 'orders')
+      )
+    );
 
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'invoices'), limit(140)),
-          (snap) => {
-            const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) }));
-            list.sort((a, b) => {
-              const ta = (a.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
-              const tb = (b.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
-              return tb - ta;
-            });
-            setInvoices(list);
-          },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'invoices')
-        )
-      );
-
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'loyaltyCustomers'), limit(80)),
-          (snap) => setCustomers(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<LoyaltyCustomer, 'id'>) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'loyaltyCustomers')
-        )
-      );
-
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'rewards'), limit(40)),
-          (snap) => setRewards(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Reward, 'id'>) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'rewards')
-        )
-      );
-
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'deliveryChannels'), limit(20)),
-          (snap) => setDeliveryChannels(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DeliveryChannel, 'id'>) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'deliveryChannels')
-        )
-      );
-
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'staff'), limit(50)),
-          (snap) => setStaffMembers(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StaffMember, 'id'>) }))),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'staff')
-        )
-      );
-
-      unsubscribers.push(
-        onSnapshot(
-          query(collection(db, 'inventoryLogs'), limit(40)),
-          (snap) => {
-            const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<InventoryLog, 'id'>) }));
-            list.sort((a, b) => {
-              const ta = (a.createdAt as { toMillis?: () => number })?.toMillis?.() || 0;
-              const tb = (b.createdAt as { toMillis?: () => number })?.toMillis?.() || 0;
-              return tb - ta;
-            });
-            setInventoryLogs(list);
-          },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'inventoryLogs')
-        )
-      );
-    }
+    unsubscribers.push(
+      onSnapshot(
+        query(collection(db, 'invoices'), where('total', '>=', 0), limit(140)),
+        (snap) => {
+          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) }));
+          list.sort((a, b) => {
+            const ta = (a.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
+            const tb = (b.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
+            return tb - ta;
+          });
+          setInvoices(list);
+        },
+        (err) => logListenerError(err, 'invoices')
+      )
+    );
 
     return () => unsubscribers.forEach((u) => u());
-  }, [staffUnlocked, soundEnabled]);
+  }, [staffUnlocked]);
 
-  const handleLoadStarterData = async () => {
-    if (!staffUnlocked || seeding) return;
-    setSeeding(true);
+  const persistAppConfig = async (patch: {
+    categories?: CategoryItem[];
+    adminPinHash?: string;
+    cashierPinHash?: string;
+  }): Promise<boolean> => {
     try {
-      const batch = writeBatch(db);
-      STARTER_MENU_ITEMS.forEach((item, idx) => {
-        batch.set(doc(db, 'menuItems', `dish_${idx + 1}`), { ...item, updatedAt: serverTimestamp() });
-      });
-      STARTER_TABLES.forEach((table) => {
-        batch.set(doc(db, 'diningTables', `table_${table.number}`), { ...table, updatedAt: serverTimestamp() });
-      });
-      STARTER_REWARDS.forEach((reward, idx) => {
-        batch.set(doc(db, 'rewards', `reward_${idx + 1}`), { ...reward, updatedAt: serverTimestamp() });
-      });
-      STARTER_DELIVERY_CHANNELS.forEach((ch) => {
-        batch.set(doc(db, 'deliveryChannels', sanitizeId(ch.name.toLowerCase())), { ...ch, updatedAt: serverTimestamp() });
-      });
-      STARTER_LOYALTY_CUSTOMERS.forEach((c) => {
-        batch.set(doc(db, 'loyaltyCustomers', sanitizeId(c.memberCode)), { ...c, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
-      });
-      batch.set(doc(db, 'settings', 'main'), { ...DEFAULT_SETTINGS, updatedAt: serverTimestamp() });
-      batch.set(doc(db, 'staff', 'owner_main'), {
-        displayName: 'Propriétaire',
-        role: 'admin',
-        station: 'Direction',
-        active: true,
-        createdAt: serverTimestamp(),
+      const hashes = getRoleHashes();
+      await setDoc(doc(db, 'settings', 'app_config'), {
+        categoriesJson: JSON.stringify(patch.categories || categories),
+        adminPinHash: patch.adminPinHash || hashes.admin,
+        cashierPinHash: patch.cashierPinHash || hashes.cashier,
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'starter-setup');
-    } finally {
-      setSeeding(false);
+      setCloudConfigSynced(true);
+      return true;
+    } catch {
+      return false;
     }
   };
 
-  const createOrder = async (payload: {
-    source: OrderSource;
+  const handleSyncPins = async (role: AccessRole, newPin: string): Promise<boolean> => {
+    const digest = hashPasscode(newPin);
+    return persistAppConfig(
+      role === 'admin' ? { adminPinHash: digest } : { cashierPinHash: digest }
+    );
+  };
+
+  const handleAddCategory = (cat: CategoryItem) => {
+    setCategories((prev) => {
+      if (prev.some((c) => c.label.toLowerCase() === cat.label.toLowerCase())) return prev;
+      const next = [...prev, cat];
+      saveCategories(next);
+      void persistAppConfig({ categories: next });
+      return next;
+    });
+  };
+
+  const handleRenameCategory = (cat: CategoryItem, newLabel: string, newBase: BaseMenuCategory) => {
+    const clean = newLabel.trim().slice(0, 40);
+    if (!clean) return;
+    setCategories((prev) => {
+      const next = prev.map((c) =>
+        c.id === cat.id ? { ...c, label: clean, baseCategory: newBase } : c
+      );
+      saveCategories(next);
+      void persistAppConfig({ categories: next });
+      return next;
+    });
+    setDishCategoryLabels((prev) => {
+      const next = { ...prev };
+      menuItems.forEach((item) => {
+        if (getDishDisplayCategory(item, prev).toLowerCase() === cat.label.toLowerCase()) {
+          next[item.id] = clean;
+          saveDishCategoryLabel(item.id, clean);
+        }
+      });
+      return next;
+    });
+  };
+
+  const handleDeleteCategory = (cat: CategoryItem) => {
+    setCategories((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((c) => c.id !== cat.id);
+      saveCategories(next);
+      void persistAppConfig({ categories: next });
+      return next;
+    });
+  };
+
+  const handleGuestOrderSubmit = async (payload: {
+    mode: 'dinein' | 'delivery';
     table?: DiningTable;
-    deliveryPlace?: string;
+    deliveryPlace: string;
+    customerName: string;
     items: OrderItem[];
+    paymentMethod: PaidMethod;
     notes: string;
-    customerId?: string;
-    customerName?: string;
-    discount: number;
-    paymentMethod?: PaidMethod | 'unpaid';
-  }): Promise<{ orderId: string; orderNumber: string; orderData: Order } | null> => {
+  }): Promise<{ orderId: string; orderNumber: string } | null> => {
     const orderId = `ord_${Date.now()}_${Math.floor(Math.random() * 999)}`;
     const orderNumber = makeOrderNumber();
     const subtotal = payload.items.reduce((s, i) => s + i.price * i.quantity, 0);
     const taxRate = settings.taxRate / 100;
     const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
-    const discount = Math.max(0, Math.min(subtotal, payload.discount));
-    const total = Number(Math.max(0, subtotal - discount).toFixed(2));
+    const total = Number(Math.max(0, subtotal).toFixed(2));
+    const source: OrderSource = payload.table ? 'table' : 'kiosk';
 
     const newOrderDoc = {
       orderNumber,
-      source: payload.source,
+      source,
       ...(payload.table ? { tableId: payload.table.id, tableName: payload.table.name } : {}),
-      ...(payload.deliveryPlace ? { deliveryPlace: payload.deliveryPlace.slice(0, 140) } : {}),
       ...(payload.customerName ? { customerName: payload.customerName.slice(0, 80) } : {}),
-      ...(payload.customerId ? { customerId: payload.customerId } : {}),
       status: 'new' as OrderStatus,
       items: payload.items.slice(0, 30),
       subtotal: Number(subtotal.toFixed(2)),
       taxAmount,
-      discount: Number(discount.toFixed(2)),
+      discount: 0,
       total,
-      paymentMethod: payload.paymentMethod || 'unpaid',
+      paymentMethod: payload.paymentMethod,
       ...(payload.notes ? { notes: payload.notes.slice(0, 240) } : {}),
       createdBy: staffUnlocked ? 'staff-passcode' : 'guest-qr',
       createdAt: serverTimestamp(),
@@ -391,52 +540,9 @@ function RestaurantApp() {
       });
 
       await batch.commit();
-      return {
-        orderId,
-        orderNumber,
-        orderData: { id: orderId, ...newOrderDoc, createdAt: new Date(), updatedAt: new Date() },
-      };
+      return { orderId, orderNumber };
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
-    }
-  };
-
-  const handleGuestOrderSubmit = async (payload: {
-    mode: 'dinein' | 'delivery';
-    table?: DiningTable;
-    deliveryPlace: string;
-    customerName: string;
-    items: OrderItem[];
-    paymentMethod: PaidMethod;
-    notes: string;
-  }): Promise<string | null> => {
-    const res = await createOrder({
-      source: payload.mode === 'dinein' && payload.table ? 'table' : 'kiosk',
-      table: payload.table,
-      deliveryPlace: payload.mode === 'delivery' ? payload.deliveryPlace : '',
-      customerName: payload.customerName,
-      items: payload.items,
-      discount: 0,
-      paymentMethod: payload.paymentMethod,
-      notes: payload.notes,
-    });
-    return res ? res.orderNumber : null;
-  };
-
-  const handleUpdateOrderStatus = async (order: Order, status: OrderStatus) => {
-    try {
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'orders', order.id), { status, updatedAt: serverTimestamp() });
-      if (order.tableId) {
-        if (status === 'ready') {
-          batch.update(doc(db, 'diningTables', order.tableId), { status: 'bill', currentOrderId: order.id, updatedAt: serverTimestamp() });
-        } else if (status === 'served' || status === 'paid' || status === 'cancelled') {
-          batch.update(doc(db, 'diningTables', order.tableId), { status: 'free', currentOrderId: '', updatedAt: serverTimestamp() });
-        }
-      }
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
     }
   };
 
@@ -453,7 +559,9 @@ function RestaurantApp() {
       invoiceNumber,
       orderId: order.id,
       source: order.source,
-      ...(order.deliveryPlace || order.tableName ? { tableName: (order.deliveryPlace || order.tableName || '').slice(0, 40) } : {}),
+      ...(order.deliveryPlace || order.tableName
+        ? { tableName: (order.deliveryPlace || order.tableName || '').slice(0, 40) }
+        : {}),
       subtotal: order.subtotal,
       taxAmount: order.taxAmount,
       discount: order.discount,
@@ -474,7 +582,11 @@ function RestaurantApp() {
       });
       batch.set(doc(db, 'invoices', invoiceId), invoicePayload);
       if (table) {
-        batch.update(doc(db, 'diningTables', table.id), { status: 'free', currentOrderId: '', updatedAt: serverTimestamp() });
+        batch.update(doc(db, 'diningTables', table.id), {
+          status: 'free',
+          currentOrderId: '',
+          updatedAt: serverTimestamp(),
+        });
       }
       await batch.commit();
       return { id: invoiceId, ...invoicePayload, issuedAt: new Date() };
@@ -483,41 +595,167 @@ function RestaurantApp() {
     }
   };
 
-  const handleAdjustStock = async (item: MenuItem, delta: number, reason: string) => {
+  const handleCancelOrder = async (order: Order): Promise<void> => {
     if (!staffUnlocked) return;
-    const nextStock = Math.max(0, item.stock + delta);
-    const logId = `log_${Date.now()}_${Math.floor(Math.random() * 999)}`;
     try {
       const batch = writeBatch(db);
-      batch.update(doc(db, 'menuItems', item.id), {
+      batch.update(doc(db, 'orders', order.id), {
+        status: 'cancelled',
+        updatedAt: serverTimestamp(),
+      });
+      if (order.tableId) {
+        const matchedTable = tables.find((t) => t.id === order.tableId);
+        if (matchedTable && matchedTable.currentOrderId === order.id) {
+          batch.update(doc(db, 'diningTables', matchedTable.id), {
+            status: 'free',
+            currentOrderId: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      order.items.forEach((it) => {
+        const menuDoc = menuItems.find((m) => m.id === it.menuItemId);
+        if (menuDoc) {
+          batch.update(doc(db, 'menuItems', menuDoc.id), {
+            stock: menuDoc.stock + it.quantity,
+            available: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+    }
+  };
+
+  const handleCallWaiter = async (table: DiningTable): Promise<void> => {
+    try {
+      await updateDoc(doc(db, 'diningTables', table.id), {
+        status: 'bill',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `diningTables/${table.id}`);
+    }
+  };
+
+  const handleDismissWaiterCall = async (table: DiningTable): Promise<void> => {
+    const hasPending = orders.some(
+      (o) =>
+        o.tableId === table.id &&
+        ['new', 'preparing', 'ready', 'served'].includes(o.status)
+    );
+    try {
+      await updateDoc(doc(db, 'diningTables', table.id), {
+        status: hasPending ? 'occupied' : 'free',
+        updatedAt: serverTimestamp(),
+      });
+      setWaiterCallAlert((prev) => (prev?.id === table.id ? null : prev));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `diningTables/${table.id}`);
+    }
+  };
+
+  const handleDirectCounterSale = async (payload: {
+    items: OrderItem[];
+    customerName: string;
+    notes: string;
+    paymentMethod: PaidMethod;
+  }): Promise<{ invoice: Invoice; order: Order } | null> => {
+    if (!staffUnlocked) return null;
+    const orderId = `ord_${Date.now()}_${Math.floor(Math.random() * 999)}`;
+    const orderNumber = makeOrderNumber();
+    const subtotal = payload.items.reduce((s, i) => s + i.price * i.quantity, 0);
+    const taxRate = settings.taxRate / 100;
+    const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
+    const total = Number(Math.max(0, subtotal).toFixed(2));
+
+    const newOrderDoc = {
+      orderNumber,
+      source: 'kiosk' as OrderSource,
+      deliveryPlace: 'Comptoir',
+      ...(payload.customerName ? { customerName: payload.customerName.slice(0, 80) } : {}),
+      status: 'new' as OrderStatus,
+      items: payload.items.slice(0, 30),
+      subtotal: Number(subtotal.toFixed(2)),
+      taxAmount,
+      discount: 0,
+      total,
+      paymentMethod: payload.paymentMethod,
+      ...(payload.notes ? { notes: payload.notes.slice(0, 240) } : {}),
+      createdBy: 'staff-passcode',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      // Step 1: create order as 'new' (matches Firestore allow create rule) & deduct stock
+      const createBatch = writeBatch(db);
+      createBatch.set(doc(db, 'orders', orderId), newOrderDoc);
+      payload.items.forEach((it) => {
+        const menuDoc = menuItems.find((m) => m.id === it.menuItemId);
+        if (menuDoc) {
+          const nextStock = Math.max(0, menuDoc.stock - it.quantity);
+          createBatch.update(doc(db, 'menuItems', menuDoc.id), {
+            stock: nextStock,
+            available: nextStock > 0 ? menuDoc.available : false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+      await createBatch.commit();
+
+      // Step 2: immediately mark paid and issue receipt invoice into caisse
+      const orderObj: Order = {
+        id: orderId,
+        ...newOrderDoc,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      const invoice = await handleMarkDeliveredAndPaid(
+        orderObj,
+        undefined,
+        payload.paymentMethod
+      );
+      if (!invoice) return null;
+      return {
+        invoice,
+        order: { ...orderObj, status: 'paid' },
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
+    }
+  };
+
+  const handleAdjustStock = async (item: MenuItem, delta: number, _reason: string) => {
+    if (!staffUnlocked) return;
+    const nextStock = Math.max(0, item.stock + delta);
+    try {
+      await updateDoc(doc(db, 'menuItems', item.id), {
         stock: nextStock,
         available: nextStock > 0 ? item.available : false,
         updatedAt: serverTimestamp(),
       });
-      batch.set(doc(db, 'inventoryLogs', logId), {
-        itemId: item.id,
-        itemName: item.name,
-        delta,
-        newStock: nextStock,
-        reason: reason.slice(0, 120),
-        updatedBy: 'staff-passcode',
-        createdAt: serverTimestamp(),
-      });
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `menuItems/${item.id}`);
-    }
-  };
-
-  const handleToggleItemAvailable = async (item: MenuItem) => {
-    try {
-      await updateDoc(doc(db, 'menuItems', item.id), { available: !item.available, updatedAt: serverTimestamp() });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `menuItems/${item.id}`);
     }
   };
 
-  const handleSaveMenuItem = async (payload: DishFormPayload): Promise<{ localImageOnly?: boolean }> => {
+  const handleToggleItemAvailable = async (item: MenuItem) => {
+    try {
+      await updateDoc(doc(db, 'menuItems', item.id), {
+        available: !item.available,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `menuItems/${item.id}`);
+    }
+  };
+
+  const handleSaveMenuItem = async (
+    payload: DishFormPayload
+  ): Promise<{ localImageOnly?: boolean; categoryFallback?: boolean }> => {
     const itemId = payload.id ? sanitizeId(payload.id) : `dish_${Date.now()}`;
     const imageId = payload.uploadedImage ? sanitizeId(`img_${itemId}_${Date.now()}`) : null;
     let finalImageUrl = payload.imageUrl?.trim() || undefined;
@@ -527,23 +765,44 @@ function RestaurantApp() {
       finalImageUrl = makeDishImageRef(imageId);
     }
 
-    const menuDoc: Record<string, unknown> = {
-      name: payload.name.slice(0, 80),
-      category: payload.category,
-      price: payload.price,
-      stock: payload.stock,
-      lowStockThreshold: payload.lowStockThreshold,
-      unit: payload.unit.slice(0, 20),
-      prepMinutes: payload.prepMinutes,
-      available: payload.available,
-      updatedAt: serverTimestamp(),
+    const desiredCategory = payload.category.trim().slice(0, 40) || 'Plats';
+    const isCustomCategory = !isBaseMenuCategory(desiredCategory);
+    const baseCategory = getBaseCategoryForLabel(desiredCategory, categories);
+
+    const buildMenuDoc = (categoryValue: string): Record<string, unknown> => {
+      const docObj: Record<string, unknown> = {
+        name: payload.name.slice(0, 80),
+        category: categoryValue,
+        price: payload.price,
+        stock: payload.stock,
+        lowStockThreshold: payload.lowStockThreshold,
+        unit: payload.unit.slice(0, 20),
+        prepMinutes: payload.prepMinutes,
+        available: payload.available,
+        updatedAt: serverTimestamp(),
+      };
+      if (payload.description) {
+        docObj.description = payload.description.slice(0, 240);
+      }
+      if (finalImageUrl) {
+        docObj.imageUrl = finalImageUrl.slice(0, 500);
+      }
+      return docObj;
     };
-    if (payload.description) {
-      menuDoc.description = payload.description.slice(0, 240);
-    }
-    if (finalImageUrl) {
-      menuDoc.imageUrl = finalImageUrl.slice(0, 500);
-    }
+
+    const recordCustomLabel = () => {
+      if (isCustomCategory) {
+        saveDishCategoryLabel(itemId, desiredCategory);
+        setDishCategoryLabels((prev) => ({ ...prev, [itemId]: desiredCategory }));
+      } else {
+        saveDishCategoryLabel(itemId, '');
+        setDishCategoryLabels((prev) => {
+          const next = { ...prev };
+          delete next[itemId];
+          return next;
+        });
+      }
+    };
 
     try {
       const batch = writeBatch(db);
@@ -554,16 +813,29 @@ function RestaurantApp() {
           updatedAt: serverTimestamp(),
         });
       }
-      batch.set(doc(db, 'menuItems', itemId), menuDoc);
+      batch.set(doc(db, 'menuItems', itemId), buildMenuDoc(desiredCategory));
       await batch.commit();
+      recordCustomLabel();
       return {};
     } catch (error) {
       const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-      if (payload.uploadedImage && imageId && msg.includes('permission')) {
+      if (msg.includes('permission')) {
+        let localImageOnly = false;
+        let categoryFallback = false;
+        const safeCategory = isCustomCategory ? baseCategory : desiredCategory;
+        if (isCustomCategory) categoryFallback = true;
+        if (payload.uploadedImage && imageId) localImageOnly = true;
+
         try {
-          await setDoc(doc(db, 'menuItems', itemId), menuDoc);
-          return { localImageOnly: true };
+          await setDoc(doc(db, 'menuItems', itemId), buildMenuDoc(safeCategory));
+          recordCustomLabel();
+          return { localImageOnly, categoryFallback };
         } catch (fallbackErr) {
+          if (payload.price > 10000) {
+            throw new Error(
+              'Les règles Firebase actuelles limitent le prix à 10 000. Déployez les règles Firestore mises à jour pour enregistrer des prix plus élevés en FCFA.'
+            );
+          }
           handleFirestoreError(fallbackErr, OperationType.WRITE, `menuItems/${itemId}`);
         }
       }
@@ -571,98 +843,82 @@ function RestaurantApp() {
     }
   };
 
-  const handleAddCustomer = async (displayName: string, memberCode: string, _phone?: string) => {
-    const id = sanitizeId(memberCode);
+  const handleDeleteMenuItem = async (item: MenuItem): Promise<{ archivedOnly?: boolean }> => {
     try {
-      await setDoc(doc(db, 'loyaltyCustomers', id), {
-        displayName: displayName.slice(0, 80),
-        memberCode,
-        points: 0,
-        visits: 0,
-        tier: 'Bronze',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `loyaltyCustomers/${id}`);
-    }
-  };
-
-  const handleAddReward = async (reward: Omit<Reward, 'id' | 'updatedAt'>) => {
-    const id = `reward_${Date.now()}`;
-    try {
-      await setDoc(doc(db, 'rewards', id), { ...reward, updatedAt: serverTimestamp() });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `rewards/${id}`);
-    }
-  };
-
-  const handleBonusPoints = async (customer: LoyaltyCustomer, pts: number) => {
-    const nextPts = Math.max(0, customer.points + pts);
-    try {
-      await updateDoc(doc(db, 'loyaltyCustomers', customer.id), {
-        points: nextPts,
-        tier: computeTier(nextPts),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `loyaltyCustomers/${customer.id}`);
-    }
-  };
-
-  const handleUpdateDeliveryChannel = async (channel: DeliveryChannel, patch: Partial<DeliveryChannel>) => {
-    try {
-      await updateDoc(doc(db, 'deliveryChannels', channel.id), { ...patch, updatedAt: serverTimestamp() });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `deliveryChannels/${channel.id}`);
-    }
-  };
-
-  const handleCreateDeliveryOrder = async (source: OrderSource, customerName: string, itemId: string, qty: number) => {
-    const dish = menuItems.find((m) => m.id === itemId);
-    if (!dish) return;
-    const result = await createOrder({
-      source,
-      deliveryPlace: `${source} · ${customerName}`,
-      items: [{ menuItemId: dish.id, name: dish.name, price: dish.price, quantity: qty }],
-      notes: '',
-      customerName,
-      discount: 0,
-      paymentMethod: 'online',
-    });
-    if (!result) return;
-    const ch = deliveryChannels.find((c) => c.id === source);
-    if (ch) {
+      await deleteDoc(doc(db, 'menuItems', item.id));
+      return {};
+    } catch {
       try {
-        await updateDoc(doc(db, 'deliveryChannels', ch.id), {
-          ordersCount: increment(1),
-          revenue: increment(result.orderData.total),
+        await updateDoc(doc(db, 'menuItems', item.id), {
+          available: false,
+          stock: 0,
           updatedAt: serverTimestamp(),
         });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `deliveryChannels/${ch.id}`);
+        return { archivedOnly: true };
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.UPDATE, `menuItems/${item.id}`);
       }
     }
   };
 
-  const handleUpsertStaffMember = async (uid: string, displayName: string, role: StaffRole, active: boolean, _email?: string) => {
-    const cleanUid = sanitizeId(uid);
+  const handleSaveTable = async (payload: TableFormPayload): Promise<string> => {
+    const id = payload.id ? sanitizeId(payload.id) : `table_${Date.now()}`;
+    const existingTable = tables.find((t) => t.id === id);
     try {
-      await setDoc(doc(db, 'staff', cleanUid), {
-        displayName: displayName.slice(0, 80),
-        role,
-        active,
-        createdAt: serverTimestamp(),
+      await setDoc(doc(db, 'diningTables', id), {
+        number: payload.number,
+        name: payload.name.slice(0, 40),
+        zone: payload.zone,
+        seats: payload.seats,
+        status: existingTable?.status || 'free',
+        ...(existingTable?.currentOrderId ? { currentOrderId: existingTable.currentOrderId } : {}),
         updatedAt: serverTimestamp(),
-      }, { merge: true });
+      });
+      if (hiddenTableIds.includes(id)) {
+        const next = hiddenTableIds.filter((tid) => tid !== id);
+        setHiddenTableIds(next);
+        try {
+          window.localStorage.setItem(HIDDEN_TABLES_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return id;
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `staff/${cleanUid}`);
+      handleFirestoreError(error, OperationType.WRITE, `diningTables/${id}`);
+    }
+  };
+
+  const handleDeleteTable = async (table: DiningTable): Promise<{ hiddenLocally?: boolean }> => {
+    try {
+      await deleteDoc(doc(db, 'diningTables', table.id));
+      return {};
+    } catch {
+      const next = [...new Set([...hiddenTableIds, table.id])];
+      setHiddenTableIds(next);
+      try {
+        window.localStorage.setItem(HIDDEN_TABLES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return { hiddenLocally: true };
     }
   };
 
   const handleUpdateSettings = async (patch: Partial<RestaurantSettings>) => {
     try {
-      await setDoc(doc(db, 'settings', 'main'), { ...settings, ...patch, updatedAt: serverTimestamp() });
+      await setDoc(doc(db, 'settings', 'main'), {
+        ...settings,
+        ...patch,
+        updatedAt: serverTimestamp(),
+      });
+      if (patch.currency && typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('tf_currency_explicit_v1', '1');
+        } catch {
+          // ignore
+        }
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'settings/main');
     }
@@ -671,15 +927,14 @@ function RestaurantApp() {
   const openGuestMenuForTable = (table?: DiningTable) => {
     setGuestTableId(table?.id || null);
     setGuestTableName(table?.name || null);
-    setGuestMode(table ? 'dinein' : 'delivery');
     setView('menu');
   };
 
-  const liveOrdersCount = orders.filter((o) => ['new', 'preparing', 'ready'].includes(o.status)).length;
-  const activeKitchenCount = orders.filter((o) => ['new', 'preparing'].includes(o.status)).length;
+  const activeView: AppView =
+    staffRole === 'cashier' ? 'cashier' : view === 'menu' ? 'menu' : 'admin';
 
-  // PUBLIC GUEST MENU (Phones / Tablets / QR)
-  if (!canAccessStaffData) {
+  // PUBLIC GUEST MENU (QR Table scan)
+  if (!staffUnlocked) {
     return (
       <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
         <OfflineBanner />
@@ -711,23 +966,28 @@ function RestaurantApp() {
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
           <GuestMenuView
             menuItems={menuItems}
-            tables={tables}
+            tables={visibleTables}
             settings={settings}
+            categories={syncedCategories}
+            dishCategoryLabels={dishCategoryLabels}
             presetTableId={guestTableId}
             presetTableName={guestTableName}
-            presetMode={guestMode}
+            presetMode="dinein"
+            loading={!dataLoaded}
             onSubmitOrder={handleGuestOrderSubmit}
+            onCallWaiter={handleCallWaiter}
           />
         </main>
 
         {showPasscodeModal && (
           <PasscodeModal
             onClose={() => setShowPasscodeModal(false)}
-            onSuccess={() => {
-              setStaffUnlocked(true);
+            onSuccess={(role) => {
+              setStaffRole(role);
               setShowPasscodeModal(false);
-              if (!urlInit.isMenuLink) {
-                setView('cashier');
+              setView(role === 'cashier' ? 'cashier' : 'admin');
+              if (role === 'admin') {
+                setAdminTab('orders');
               }
             }}
           />
@@ -736,14 +996,7 @@ function RestaurantApp() {
     );
   }
 
-  // AUTHENTICATED STAFF / ADMIN (Frosted White + Emerald)
-  const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: 'menu', label: 'Menu QR', icon: <QrCode className="w-4 h-4" /> },
-    { id: 'cashier', label: 'Caissier', icon: <Receipt className="w-4 h-4" />, badge: liveOrdersCount || undefined },
-    { id: 'kitchen', label: 'Cuisine', icon: <ChefHat className="w-4 h-4" />, badge: activeKitchenCount || undefined },
-    { id: 'admin', label: 'Admin', icon: <BarChart3 className="w-4 h-4" /> },
-  ];
-
+  // AUTHENTICATED STAFF / ADMIN (No cluttered Menu QR / Caissier / Cuisine pill bar)
   return (
     <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
       <OfflineBanner />
@@ -751,7 +1004,7 @@ function RestaurantApp() {
       <header className="no-print sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-[#E2E8F0]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <span className="font-display text-xl sm:text-2xl font-semibold text-[#065F46] whitespace-nowrap">
+            <span className="font-display text-xl sm:text-2xl font-semibold text-[#065F46] whitespace-nowrap truncate">
               {settings.restaurantName}
             </span>
             {isOnline ? (
@@ -761,41 +1014,56 @@ function RestaurantApp() {
             )}
           </div>
 
-          <nav className="hidden lg:flex items-center gap-1 bg-[#F1F5F9] p-1 rounded-full">
-            {navItems.map((item) => {
-              const active = view === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setView(item.id)}
-                  className={`min-h-[38px] px-4 rounded-full text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-all ${
-                    active
-                      ? 'bg-[#059669] text-white shadow-sm'
-                      : 'text-[#475569] hover:text-[#065F46]'
-                  }`}
-                >
-                  {item.icon}
-                  <span>{item.label}</span>
-                  {item.badge !== undefined && (
-                    <span className={`font-mono tabular-nums ${active ? 'text-[#D1FAE5]' : 'text-[#059669]'}`}>
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
           <div className="flex items-center gap-2.5 shrink-0">
+            {isAdmin && activeView === 'menu' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminTab('places');
+                  setView('admin');
+                }}
+                className="min-h-[38px] px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Retour Places &amp; QR</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={async () => {
+                unlockOrderAlertAudio();
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                if (next) {
+                  playOrderAlertChime();
+                  await requestNotificationPermission();
+                }
+              }}
+              className={`min-h-[38px] px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                soundEnabled
+                  ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]'
+                  : 'border-[#E2E8F0] bg-white text-[#64748B]'
+              }`}
+              title={soundEnabled ? 'Alertes sonores activées' : 'Alertes sonores désactivées'}
+              aria-label="Alertes nouvelles commandes"
+            >
+              {soundEnabled ? (
+                <Bell className="w-4 h-4" />
+              ) : (
+                <BellOff className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">{soundEnabled ? 'Alertes' : 'Muet'}</span>
+            </button>
             <PWAInstallButton compact />
             <div className="hidden sm:block text-right">
               <div className="text-xs font-semibold text-[#1E293B]">Équipe</div>
-              <div className="text-[10px] text-[#059669] font-medium">Admin</div>
+              <div className="text-[10px] text-[#059669] font-medium">
+                {staffRole ? ACCESS_ROLE_LABELS[staffRole] : ''}
+              </div>
             </div>
             <button
               type="button"
-              onClick={() => setStaffUnlocked(false)}
+              onClick={() => setStaffRole(null)}
               className="min-h-[38px] min-w-[38px] rounded-full border border-[#E2E8F0] bg-white flex items-center justify-center text-[#64748B] hover:text-[#1E293B]"
               aria-label="Verrouiller"
             >
@@ -805,116 +1073,194 @@ function RestaurantApp() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-12">
-        {dataLoaded && menuItems.length === 0 && isAdmin && (
-          <div className="mb-6 bg-white border border-[#A7F3D0] rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-            <h2 className="font-display text-xl font-semibold text-[#1E293B]">
-              Carte vide
-            </h2>
+      {/* Prominent live alert banner when a customer calls a waiter */}
+      {waiterCallAlert && (
+        <div className="no-print fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-[#B45309] text-white rounded-3xl p-4 shadow-2xl border-2 border-[#FCD34D] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center shrink-0 animate-pulse">
+              <BellRing className="w-5 h-5 text-[#FEF3C7]" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-bold uppercase tracking-wide text-[#FEF3C7]">
+                Appel serveur !
+              </p>
+              <p className="text-sm font-semibold truncate">
+                {waiterCallAlert.name} demande un serveur
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleDismissWaiterCall(waiterCallAlert)}
+            className="min-h-[36px] px-4 rounded-full bg-white text-[#92400E] text-xs font-bold hover:bg-[#FFFBEB] shrink-0"
+          >
+            Compris
+          </button>
+        </div>
+      )}
+
+      {/* Prominent live alert banner when a new order arrives */}
+      {newOrderAlert && !waiterCallAlert && (
+        <div className="no-print fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-[#065F46] text-white rounded-3xl p-4 shadow-2xl border-2 border-[#34D399] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center shrink-0 animate-pulse">
+              <Bell className="w-5 h-5 text-[#A7F3D0]" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-bold uppercase tracking-wide text-[#A7F3D0]">
+                {newOrderAlert.count > 1
+                  ? `${newOrderAlert.count} nouvelles commandes !`
+                  : 'Nouvelle commande !'}
+              </p>
+              <p className="text-sm font-semibold truncate">
+                {newOrderAlert.tableLabel} · {newOrderAlert.orderNumber} ·{' '}
+                <span className="font-mono">
+                  {formatMoney(newOrderAlert.total, settings.currency || 'XOF')}
+                </span>
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              disabled={seeding}
-              onClick={handleLoadStarterData}
-              className="min-h-[44px] px-6 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shrink-0"
+              onClick={() => {
+                setNewOrderAlert(null);
+                if (isAdmin) {
+                  setAdminTab('orders');
+                  setView('admin');
+                } else {
+                  setView('cashier');
+                }
+              }}
+              className="min-h-[36px] px-3.5 rounded-full bg-white text-[#065F46] text-xs font-bold hover:bg-[#ECFDF5]"
             >
-              <ShoppingBag className="w-4 h-4" />
-              <span>{seeding ? 'Chargement...' : 'Charger le menu'}</span>
+              Voir
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewOrderAlert(null)}
+              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+              aria-label="Fermer l'alerte"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-12">
+        {syncError && (
+          <div className="mb-5 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium px-4 py-3 rounded-2xl flex items-center justify-between gap-3">
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              className="underline font-semibold shrink-0"
+            >
+              Fermer
             </button>
           </div>
         )}
+        {dataLoaded && menuItems.length === 0 && isAdmin && (
+          <div className="mb-6 bg-white border border-[#A7F3D0] rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+            <div>
+              <h2 className="font-display text-xl font-semibold text-[#1E293B]">
+                Configurez votre carte
+              </h2>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Ajoutez vos plats, vos tables et imprimez vos codes QR.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminTab('settings');
+                  setView('admin');
+                }}
+                className="min-h-[42px] px-5 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-sm font-semibold hover:border-[#059669] hover:text-[#065F46] transition-colors"
+              >
+                Paramètres
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminTab('inventory');
+                  setView('admin');
+                }}
+                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2"
+              >
+                <ShoppingBag className="w-4 h-4" />
+                <span>Plats &amp; Catégories</span>
+              </button>
+            </div>
+          </div>
+        )}
 
-        {view === 'menu' && (
+        {activeView === 'menu' && (
           <GuestMenuView
             menuItems={menuItems}
-            tables={tables}
+            tables={visibleTables}
             settings={settings}
+            categories={syncedCategories}
+            dishCategoryLabels={dishCategoryLabels}
             presetTableId={guestTableId}
             presetTableName={guestTableName}
-            presetMode={guestMode}
+            presetMode="dinein"
+            loading={!dataLoaded}
             onSubmitOrder={handleGuestOrderSubmit}
+            onCallWaiter={handleCallWaiter}
           />
         )}
 
-        {view === 'cashier' && (
+        {activeView === 'cashier' && (
           <CashierView
-            tables={tables}
+            tables={visibleTables}
+            menuItems={menuItems}
+            categories={syncedCategories}
+            dishCategoryLabels={dishCategoryLabels}
             orders={orders}
+            invoices={invoices}
             settings={settings}
-            onUpdateStatus={handleUpdateOrderStatus}
             onMarkDeliveredAndPaid={handleMarkDeliveredAndPaid}
-            onOpenQrHub={() => {
-              setAdminTab('qr');
-              setView('admin');
-            }}
+            onDirectCounterSale={handleDirectCounterSale}
+            onCancelOrder={handleCancelOrder}
+            onDismissWaiterCall={handleDismissWaiterCall}
             onViewReceipt={(invoice, order) => setReceiptView({ invoice, order })}
           />
         )}
 
-        {view === 'kitchen' && (
-          <KitchenDisplayView
-            orders={orders}
-            soundEnabled={soundEnabled}
-            onToggleSound={() => setSoundEnabled((s) => !s)}
-            onEnablePush={async () => {
-              await requestNotificationPermission();
-              playKitchenChime();
-            }}
-            onUpdateStatus={handleUpdateOrderStatus}
-          />
-        )}
-
-        {view === 'admin' && (
+        {activeView === 'admin' && isAdmin && (
           <AdminDashboardView
             tab={adminTab}
             onTabChange={setAdminTab}
-            tables={tables}
+            tables={visibleTables}
             menuItems={menuItems}
+            categories={syncedCategories}
+            dishCategoryLabels={dishCategoryLabels}
             orders={orders}
             invoices={invoices}
-            customers={customers}
-            rewards={rewards}
-            deliveryChannels={deliveryChannels}
-            staffMembers={staffMembers}
-            inventoryLogs={inventoryLogs}
             settings={settings}
-            isAdmin={isAdmin}
             onOpenGuestMenu={openGuestMenuForTable}
             onAdjustStock={handleAdjustStock}
             onToggleItemAvailable={handleToggleItemAvailable}
             onSaveMenuItem={handleSaveMenuItem}
-            onAddCustomer={handleAddCustomer}
-            onAddReward={handleAddReward}
-            onBonusPoints={handleBonusPoints}
-            onUpdateDeliveryChannel={handleUpdateDeliveryChannel}
-            onCreateDeliveryOrder={handleCreateDeliveryOrder}
-            onUpsertStaffMember={handleUpsertStaffMember}
+            onDeleteMenuItem={handleDeleteMenuItem}
+            onAddCategory={handleAddCategory}
+            onRenameCategory={handleRenameCategory}
+            onDeleteCategory={handleDeleteCategory}
+            onSaveTable={handleSaveTable}
+            onDeleteTable={handleDeleteTable}
             onUpdateSettings={handleUpdateSettings}
+            onMarkDeliveredAndPaid={handleMarkDeliveredAndPaid}
+            onDirectCounterSale={handleDirectCounterSale}
+            onCancelOrder={handleCancelOrder}
+            onSyncPins={handleSyncPins}
+            cloudConfigSynced={cloudConfigSynced}
             onViewReceipt={(invoice, order) => setReceiptView({ invoice, order })}
           />
         )}
       </main>
-
-      <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E2E8F0] grid grid-cols-4 pb-safe">
-        {navItems.map((item) => {
-          const active = view === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setView(item.id)}
-              className={`min-h-[58px] flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
-                active ? 'text-[#059669]' : 'text-[#64748B]'
-              }`}
-            >
-              {item.icon}
-              <span>
-                {item.label}
-                {item.badge !== undefined ? ` (${item.badge})` : ''}
-              </span>
-            </button>
-          );
-        })}
-      </nav>
 
       {receiptView && (
         <ReceiptModal

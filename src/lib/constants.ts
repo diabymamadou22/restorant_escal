@@ -20,8 +20,8 @@ export const HERO_IMAGE = '/src/assets/images/hero_bistro_dining_1798113837097.j
 export const HERO_IMAGE_DAY = '/src/assets/images/hero_bistro_dining_1798113837097.jpg';
 
 export const MENU_CATEGORIES: MenuCategory[] = [
-  'Burgers',
   'Plats',
+  'Burgers',
   'Pizzas',
   'Bowls',
   'Desserts',
@@ -57,42 +57,49 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 export const ORDER_SOURCE_LABELS: Record<OrderSource, string> = {
   table: 'QR Table',
   kiosk: 'Commande Mobile',
-  ubereats: 'Uber Eats',
-  deliveroo: 'Deliveroo',
-  justeat: 'Just Eat',
+  ubereats: 'Livraison 1',
+  deliveroo: 'Livraison 2',
+  justeat: 'Livraison 3',
 };
 
 export const PAYMENT_LABELS: Record<PaymentMethod, string> = {
-  unpaid: 'À la livraison',
-  card: 'Carte bancaire',
-  contactless: 'Sans contact',
+  unpaid: 'Espèces',
   cash: 'Espèces',
-  online: 'En ligne',
+  online: 'Espèces',
+  contactless: 'Espèces',
+  card: 'Espèces',
 };
 
-export const PAID_METHODS: PaidMethod[] = ['contactless', 'card', 'online', 'cash'];
+export const PAID_METHODS: PaidMethod[] = ['cash'];
 
 export const DEFAULT_SETTINGS: Omit<RestaurantSettings, 'updatedAt'> = {
-  restaurantName: 'Table & Feu',
-  address: '14 rue des Oliviers, Lyon',
-  taxRate: 10,
-  currency: 'EUR',
-  wifiName: 'TableEtFeu-Guest',
+  restaurantName: 'Mon Restaurant',
+  address: '',
+  taxRate: 0,
+  currency: 'XOF',
+  wifiName: '',
   soundAlerts: true,
   pushAlerts: true,
 };
 
-export function formatMoney(amount: number, currency: CurrencyCode = 'EUR'): string {
+export function formatMoney(amount: number, currency: CurrencyCode = 'XOF'): string {
   const safe = Number.isFinite(amount) ? amount : 0;
+  if (currency === 'XOF') {
+    const formatted = new Intl.NumberFormat('fr-FR', {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0,
+    }).format(Math.round(safe));
+    return `${formatted} FCFA`;
+  }
   try {
     return new Intl.NumberFormat('fr-FR', {
       style: 'currency',
       currency,
-      minimumFractionDigits: currency === 'XOF' ? 0 : 2,
-      maximumFractionDigits: currency === 'XOF' ? 0 : 2,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }).format(safe);
   } catch {
-    return `${safe.toFixed(2)} €`;
+    return `${safe.toFixed(2)} ${currency}`;
   }
 }
 

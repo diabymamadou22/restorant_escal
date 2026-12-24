@@ -83,8 +83,8 @@ service cloud.firestore {
       return data.keys().hasAll(['name', 'category', 'price', 'stock', 'lowStockThreshold', 'available', 'updatedAt'])
         && data.keys().hasOnly(['name', 'category', 'price', 'description', 'imageUrl', 'stock', 'lowStockThreshold', 'unit', 'prepMinutes', 'available', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.category in ['Plats', 'Burgers', 'Pizzas', 'Bowls', 'Desserts', 'Boissons']
-        && data.price is number && data.price >= 0 && data.price <= 10000
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.price is number && data.price >= 0 && data.price <= 10000000
         && isOptionalString(data, 'description', 240)
         && isOptionalString(data, 'imageUrl', 500)
         && data.stock is number && data.stock >= 0 && data.stock <= 100000
@@ -129,10 +129,10 @@ service cloud.firestore {
         && data.status in ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled']
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 30
         && data.items[0] is map
-        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000
-        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000
-        && data.discount is number && data.discount >= 0 && data.discount <= 100000
-        && data.total is number && data.total >= 0 && data.total <= 100000
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000
+        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000
+        && data.discount is number && data.discount >= 0 && data.discount <= 100000000
+        && data.total is number && data.total >= 0 && data.total <= 100000000
         && data.paymentMethod in ['unpaid', 'card', 'contactless', 'cash', 'online']
         && isOptionalString(data, 'notes', 240)
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
@@ -147,10 +147,10 @@ service cloud.firestore {
         && data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128
         && data.source in ['table', 'kiosk', 'ubereats', 'deliveroo', 'justeat']
         && isOptionalString(data, 'tableName', 40)
-        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000
-        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000
-        && data.discount is number && data.discount >= 0 && data.discount <= 100000
-        && data.total is number && data.total >= 0 && data.total <= 100000
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 100000000
+        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 100000000
+        && data.discount is number && data.discount >= 0 && data.discount <= 100000000
+        && data.total is number && data.total >= 0 && data.total <= 100000000
         && data.paymentMethod in ['card', 'contactless', 'cash', 'online']
         && data.issuedBy is string && data.issuedBy.size() >= 1 && data.issuedBy.size() <= 128
         && isValidTimestamp(data.issuedAt);
@@ -182,7 +182,7 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
         && isOptionalString(data, 'description', 160)
         && data.pointsCost is number && data.pointsCost >= 1 && data.pointsCost <= 100000
-        && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1000
+        && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1000000
         && data.active is bool
         && isValidTimestamp(data.updatedAt);
     }
@@ -221,6 +221,15 @@ service cloud.firestore {
         && isOptionalString(data, 'wifiName', 60)
         && data.soundAlerts is bool
         && data.pushAlerts is bool
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['categoriesJson', 'adminPinHash', 'cashierPinHash', 'updatedAt'])
+        && data.keys().hasOnly(['categoriesJson', 'adminPinHash', 'cashierPinHash', 'updatedAt'])
+        && data.categoriesJson is string && data.categoriesJson.size() >= 2 && data.categoriesJson.size() <= 10000
+        && data.adminPinHash is string && data.adminPinHash.matches('^[a-fA-F0-9]{64}$')
+        && data.cashierPinHash is string && data.cashierPinHash.matches('^[a-fA-F0-9]{64}$')
         && isValidTimestamp(data.updatedAt);
     }
 
@@ -343,8 +352,12 @@ service cloud.firestore {
     match /settings/{settingId} {
       allow get: if isValidId(settingId);
       allow list: if resource.data.taxRate >= 0;
-      allow create, update: if isValidId(settingId) && isValidSettings(incoming())
-        && incoming().updatedAt == request.time;
+      allow create, update: if isValidId(settingId)
+        && incoming().updatedAt == request.time
+        && (
+          (settingId == 'app_config' && isValidAppConfig(incoming())) ||
+          (settingId != 'app_config' && isValidSettings(incoming()))
+        );
       allow delete: if false;
     }
   }

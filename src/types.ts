@@ -1,6 +1,8 @@
 export type StaffRole = 'admin' | 'manager' | 'waiter' | 'kitchen';
 
-export type MenuCategory = 'Plats' | 'Burgers' | 'Pizzas' | 'Bowls' | 'Desserts' | 'Boissons';
+export type BaseMenuCategory = 'Plats' | 'Burgers' | 'Pizzas' | 'Bowls' | 'Desserts' | 'Boissons';
+
+export type MenuCategory = string;
 
 export type TableZone = 'Salle' | 'Terrasse' | 'Comptoir';
 
@@ -153,6 +155,8 @@ export interface RestaurantSettings {
   updatedAt?: unknown;
 }
 
-export type AppView = 'menu' | 'cashier' | 'kitchen' | 'admin';
+export type AccessRole = 'admin' | 'cashier';
 
-export type AdminTab = 'overview' | 'recettes' | 'delivered' | 'inventory' | 'qr' | 'loyalty' | 'delivery' | 'staff' | 'invoices';
+export type AppView = 'menu' | 'cashier' | 'admin';
+
+export type AdminTab = 'orders' | 'places' | 'inventory' | 'settings';

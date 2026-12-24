@@ -1,3 +1,28 @@
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx) {
+    sharedAudioCtx = new AudioCtx();
+  }
+  return sharedAudioCtx;
+}
+
+export function unlockOrderAlertAudio(): void {
+  try {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
@@ -17,33 +42,47 @@ export function getNotificationPermission(): NotificationPermission | 'unsupport
   return Notification.permission;
 }
 
-export function playKitchenChime(): void {
+export function playOrderAlertChime(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate([200, 100, 250]);
+    }
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
     const now = ctx.currentTime;
 
-    const notes = [523.25, 659.25, 783.99];
-    notes.forEach((freq, idx) => {
+    // Two bright ascending restaurant service bell phrases
+    const pattern = [
+      { freq: 659.25, t: 0 },
+      { freq: 880.0, t: 0.12 },
+      { freq: 1046.5, t: 0.24 },
+      { freq: 880.0, t: 0.5 },
+      { freq: 1046.5, t: 0.62 },
+    ];
+    pattern.forEach(({ freq, t }) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
-      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.11 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.11 + 0.35);
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + t);
+      gain.gain.setValueAtTime(0.001, now + t);
+      gain.gain.exponentialRampToValueAtTime(0.24, now + t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + t + 0.34);
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start(now + idx * 0.11);
-      osc.stop(now + idx * 0.11 + 0.38);
+      osc.start(now + t);
+      osc.stop(now + t + 0.36);
     });
   } catch {
-    // Ignore audio context autoplay errors silently
+    // Ignore audio context restrictions silently
   }
 }
 
-export function sendKitchenPushNotification(title: string, body: string): void {
+export const playKitchenChime = playOrderAlertChime;
+
+export function sendOrderPushNotification(title: string, body: string): void {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
 
@@ -55,7 +94,7 @@ export function sendKitchenPushNotification(title: string, body: string): void {
             body,
             icon: '/pwa-192x192.png',
             badge: '/pwa-192x192.png',
-            tag: `kitchen-${Date.now()}`,
+            tag: `order-${Date.now()}`,
           });
         })
         .catch(() => {

@@ -1,381 +1,703 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  Ban,
+  BellRing,
   CheckCircle2,
-  ChefHat,
   Clock,
-  MapPin,
+  FileBarChart2,
+  Loader2,
+  Plus,
   QrCode,
   Receipt,
-  Truck,
+  Store,
   Users,
-  X,
-  CreditCard,
-  Smartphone,
-  Globe,
-  Banknote,
+  Utensils,
 } from 'lucide-react';
 import type {
   DiningTable,
   Invoice,
+  MenuItem,
   Order,
-  OrderStatus,
+  OrderItem,
   PaidMethod,
   RestaurantSettings,
   TableZone,
 } from '../types';
 import {
   formatMoney,
-  ORDER_SOURCE_LABELS,
-  ORDER_STATUS_LABELS,
-  PAID_METHODS,
+  formatTime,
   PAYMENT_LABELS,
 } from '../lib/constants';
-import { timestampToDate } from '../lib/firebase';
+import type { CategoryItem } from '../lib/categories';
+import { CounterSaleModal } from './CounterSaleModal';
+import { RapportZModal } from './RapportZModal';
 
 interface CashierViewProps {
   tables: DiningTable[];
+  menuItems: MenuItem[];
+  categories: CategoryItem[];
+  dishCategoryLabels: Record<string, string>;
   orders: Order[];
+  invoices: Invoice[];
   settings: RestaurantSettings;
-  onUpdateStatus: (order: Order, status: OrderStatus) => Promise<void>;
   onMarkDeliveredAndPaid: (
     order: Order,
     table: DiningTable | undefined,
     method: PaidMethod
   ) => Promise<Invoice | null>;
-  onOpenQrHub: () => void;
-  onViewReceipt: (invoice: Invoice, order: Order) => void;
+  onDirectCounterSale: (payload: {
+    items: OrderItem[];
+    customerName: string;
+    notes: string;
+    paymentMethod: PaidMethod;
+  }) => Promise<{ invoice: Invoice; order: Order } | null>;
+  onCancelOrder: (order: Order) => Promise<void>;
+  onDismissWaiterCall?: (table: DiningTable) => Promise<void>;
+  onViewReceipt: (invoice: Invoice, order?: Order) => void;
 }
 
-const ZONE_TABS: Array<'Toutes' | TableZone> = ['Toutes', 'Salle', 'Terrasse', 'Comptoir'];
+const ZONES: Array<'Toutes' | TableZone> = ['Toutes', 'Salle', 'Terrasse', 'Comptoir'];
 
-const METHOD_ICONS: Record<PaidMethod, React.ReactNode> = {
-  contactless: <Smartphone className="w-4 h-4" />,
-  card: <CreditCard className="w-4 h-4" />,
-  online: <Globe className="w-4 h-4" />,
-  cash: <Banknote className="w-4 h-4" />,
-};
+function toDate(value: unknown): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) return value;
+  const maybe = value as { toDate?: () => Date };
+  if (typeof maybe.toDate === 'function') return maybe.toDate();
+  return null;
+}
+
+function isSameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function isTableQrOrder(order: Order): boolean {
+  return order.source === 'table' || Boolean(order.tableId);
+}
+
+function isTableQrInvoice(inv: Invoice): boolean {
+  return inv.source === 'table';
+}
 
 export const CashierView: React.FC<CashierViewProps> = ({
   tables,
+  menuItems,
+  categories,
+  dishCategoryLabels,
   orders,
+  invoices,
   settings,
-  onUpdateStatus,
   onMarkDeliveredAndPaid,
-  onOpenQrHub,
+  onDirectCounterSale,
+  onCancelOrder,
+  onDismissWaiterCall,
   onViewReceipt,
 }) => {
-  const [zone, setZone] = useState<'Toutes' | TableZone>('Toutes');
+  const [zoneFilter, setZoneFilter] = useState<'Toutes' | TableZone>('Toutes');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'table' | 'counter'>('all');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [counterModalOpen, setCounterModalOpen] = useState(false);
+  const [rapportZOpen, setRapportZOpen] = useState(false);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
-  const liveOrders = useMemo(
+  const currency = settings.currency || 'XOF';
+
+  // Separate incoming table QR orders (pending validation & receipt)
+  const pendingTableOrders = useMemo(
     () =>
       orders
-        .filter((o) => !['paid', 'cancelled', 'served'].includes(o.status))
-        .sort((a, b) => timestampToDate(b.createdAt).getTime() - timestampToDate(a.createdAt).getTime()),
+        .filter(
+          (o) =>
+            ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
+            isTableQrOrder(o)
+        )
+        .sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0)),
     [orders]
   );
 
-  const filteredTables = useMemo(() => {
-    const sorted = [...tables].sort((a, b) => a.number - b.number);
-    return zone === 'Toutes' ? sorted : sorted.filter((t) => t.zone === zone);
-  }, [tables, zone]);
-
-  const selectedOrder = useMemo(
-    () => liveOrders.find((o) => o.id === selectedOrderId) || null,
-    [liveOrders, selectedOrderId]
+  // Any other pending order (fallback safety if a guest opened menu without a table)
+  const pendingOtherOrders = useMemo(
+    () =>
+      orders
+        .filter(
+          (o) =>
+            ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
+            !isTableQrOrder(o)
+        )
+        .sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0)),
+    [orders]
   );
 
-  const handleStatus = async (order: Order, next: OrderStatus) => {
-    setBusyId(order.id);
-    try {
-      await onUpdateStatus(order, next);
-      if (next === 'served') setSelectedOrderId(null);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleDeliverAndPay = async (order: Order, method: PaidMethod) => {
-    setBusyId(order.id);
-    try {
-      const table = tables.find((t) => t.id === order.tableId);
-      const inv = await onMarkDeliveredAndPaid(order, table, method);
-      if (inv) {
-        setSelectedOrderId(null);
-        onViewReceipt(inv, order);
+  const pendingByTableId = useMemo(() => {
+    const map = new Map<string, Order>();
+    pendingTableOrders.forEach((o) => {
+      if (o.tableId && !map.has(o.tableId)) {
+        map.set(o.tableId, o);
       }
+    });
+    return map;
+  }, [pendingTableOrders]);
+
+  const todayStats = useMemo(() => {
+    const now = new Date();
+    let tableTotal = 0;
+    let counterTotal = 0;
+    invoices.forEach((inv) => {
+      const d = toDate(inv.issuedAt);
+      if (d && isSameDay(d, now)) {
+        if (isTableQrInvoice(inv)) tableTotal += inv.total || 0;
+        else counterTotal += inv.total || 0;
+      }
+    });
+    return { tableTotal, counterTotal, total: tableTotal + counterTotal };
+  }, [invoices]);
+
+  const filteredInvoices = useMemo(
+    () =>
+      invoices
+        .filter((inv) => {
+          if (historyFilter === 'table') return isTableQrInvoice(inv);
+          if (historyFilter === 'counter') return !isTableQrInvoice(inv);
+          return true;
+        })
+        .slice(0, 20),
+    [invoices, historyFilter]
+  );
+
+  const ordersById = useMemo(() => {
+    const map = new Map<string, Order>();
+    orders.forEach((o) => map.set(o.id, o));
+    return map;
+  }, [orders]);
+
+  const sortedTables = useMemo(() => {
+    const list = [...tables].sort((a, b) => a.number - b.number);
+    return zoneFilter === 'Toutes' ? list : list.filter((t) => t.zone === zoneFilter);
+  }, [tables, zoneFilter]);
+
+  const handleValidate = async (order: Order, method: PaidMethod) => {
+    if (busyKey) return;
+    setErrorMsg(null);
+    setBusyKey(`${order.id}:${method}`);
+    try {
+      const matchedTable = order.tableId
+        ? tables.find((t) => t.id === order.tableId)
+        : undefined;
+      const invoice = await onMarkDeliveredAndPaid(order, matchedTable, method);
+      if (invoice) {
+        if (selectedOrderId === order.id) setSelectedOrderId(null);
+        onViewReceipt(invoice, { ...order, status: 'paid', paymentMethod: method });
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'encaisser cette commande. Réessayez."
+      );
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   };
 
-  const getOrderForTable = (table: DiningTable) =>
-    liveOrders.find((o) => o.id === table.currentOrderId || o.tableId === table.id);
+  const handleCancelConfirm = async (order: Order) => {
+    if (cancellingId) return;
+    setErrorMsg(null);
+    setCancelNotice(null);
+    setCancellingId(order.id);
+    try {
+      await onCancelOrder(order);
+      setConfirmCancelId(null);
+      setCancelNotice(`Commande ${order.orderNumber} annulée · stock remis à jour.`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Impossible d'annuler cette commande."
+      );
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
+  const handleSelectTable = (table: DiningTable) => {
+    const ord = pendingByTableId.get(table.id);
+    if (table.status === 'bill' && onDismissWaiterCall) {
+      void onDismissWaiterCall(table);
+    }
+    if (!ord) return;
+    setSelectedOrderId(ord.id);
+    const el = cardRefs.current[ord.id];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  const renderPendingCard = (order: Order, isCounterFallback = false) => {
+    const created = toDate(order.createdAt);
+    const tableLabel = order.tableName || order.deliveryPlace || 'Comptoir';
+    const isSelected = selectedOrderId === order.id;
+    const isOrderBusy = busyKey?.startsWith(`${order.id}:`) || false;
+
+    return (
+      <div
+        key={order.id}
+        ref={(el) => {
+          cardRefs.current[order.id] = el;
+        }}
+        className={`bg-white rounded-3xl border transition-all p-5 flex flex-col justify-between gap-4 shadow-sm ${
+          isSelected
+            ? 'border-[#059669] ring-2 ring-[#059669]/20'
+            : 'border-[#E2E8F0]'
+        }`}
+      >
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${
+                  isCounterFallback
+                    ? 'bg-[#FEF3C7] text-[#92400E]'
+                    : 'bg-[#065F46] text-white'
+                }`}
+              >
+                {isCounterFallback ? (
+                  <Store className="w-3.5 h-3.5" />
+                ) : (
+                  <Utensils className="w-3.5 h-3.5" />
+                )}
+                {tableLabel}
+              </span>
+              <span className="font-mono text-sm font-semibold text-[#1E293B]">
+                {order.orderNumber}
+              </span>
+            </div>
+            {created && (
+              <span className="inline-flex items-center gap-1 text-xs text-[#64748B] font-mono tabular-nums shrink-0">
+                <Clock className="w-3.5 h-3.5" />
+                {formatTime(created)}
+              </span>
+            )}
+          </div>
+
+          {order.customerName && (
+            <p className="text-xs font-medium text-[#475569]">
+              Client : <span className="text-[#1E293B] font-semibold">{order.customerName}</span>
+            </p>
+          )}
+
+          <ul className="divide-y divide-[#F1F5F9] border-t border-b border-[#F1F5F9] py-1">
+            {order.items.map((item, idx) => (
+              <li
+                key={`${item.menuItemId}-${idx}`}
+                className="py-1.5 flex items-baseline justify-between gap-3 text-sm"
+              >
+                <div className="min-w-0">
+                  <span className="font-mono font-semibold text-[#059669] mr-1.5">
+                    {item.quantity}×
+                  </span>
+                  <span className="text-[#1E293B] font-medium">{item.name}</span>
+                </div>
+                <span className="font-mono text-xs text-[#475569] tabular-nums shrink-0">
+                  {formatMoney(item.price * item.quantity, currency)}
+                </span>
+              </li>
+            ))}
+          </ul>
+
+          {order.notes && (
+            <p className="text-xs bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-3 py-2">
+              Note : {order.notes}
+            </p>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-xs text-[#64748B]">
+              Paiement : <strong className="text-[#1E293B]">Espèces</strong>
+            </span>
+            <span className="font-mono text-xl font-bold text-[#065F46] tabular-nums">
+              {formatMoney(order.total, currency)}
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-2 pt-2 border-t border-[#F1F5F9]">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+              Valider la vente &amp; donner le reçu
+            </p>
+            {confirmCancelId === order.id ? (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={cancellingId === order.id}
+                  onClick={() => void handleCancelConfirm(order)}
+                  className="px-2.5 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-semibold hover:bg-[#B91C1C] disabled:opacity-60"
+                >
+                  {cancellingId === order.id ? '…' : 'Confirmer'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancelId(null)}
+                  className="px-2.5 py-1 rounded-full border border-[#CBD5E1] bg-white text-[#475569] text-[11px] font-semibold"
+                >
+                  Non
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={isOrderBusy}
+                onClick={() => setConfirmCancelId(order.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-[#DC2626] hover:bg-[#FEF2F2] transition-colors shrink-0"
+              >
+                <Ban className="w-3 h-3" />
+                <span>Annuler</span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={isOrderBusy}
+            onClick={() => void handleValidate(order, 'cash')}
+            className="w-full min-h-[46px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-60"
+          >
+            {busyKey === `${order.id}:cash` ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4" />
+            )}
+            <span>Valider &amp; Encaisser (Espèces)</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-6">
-      {/* Light Crisp Cashier Bar */}
-      <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#E2E8F0] shadow-[0_4px_20px_-6px_rgba(15,23,42,0.06)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-baseline gap-4 flex-wrap">
+      {/* Header with prominent Direct Counter Sale button */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
           <h1 className="font-display text-3xl font-semibold text-[#1E293B]">
             Caisse
           </h1>
-          <span className="text-sm font-medium text-[#059669] tabular-nums">
-            {liveOrders.length} en cours
-          </span>
+          <p className="text-sm text-[#64748B] mt-0.5">
+            Validez les commandes QR des tables ou faites une vente directe au comptoir.
+          </p>
         </div>
-
-        <button
-          type="button"
-          onClick={onOpenQrHub}
-          className="min-h-[44px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shrink-0 shadow-sm"
-        >
-          <QrCode className="w-4 h-4" />
-          <span>Codes QR</span>
-        </button>
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <button
+            type="button"
+            onClick={() => setRapportZOpen(true)}
+            className="min-h-[46px] px-4 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-sm font-semibold hover:border-[#059669] hover:text-[#065F46] transition-colors flex items-center justify-center gap-2"
+          >
+            <FileBarChart2 className="w-4 h-4 text-[#059669]" />
+            <span>Rapport Z</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCounterModalOpen(true)}
+            className="min-h-[46px] px-6 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shadow-sm"
+          >
+            <Store className="w-4 h-4" />
+            <Plus className="w-4 h-4 -ml-1" />
+            <span>Vente directe · Comptoir</span>
+          </button>
+        </div>
       </div>
 
-      {/* Floorplan + Deliveries */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Floorplan */}
-        <div className="xl:col-span-7 space-y-4">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <h2 className="font-display text-xl font-semibold text-[#1E293B]">Plan</h2>
-            <div className="flex items-center gap-1 p-1 bg-white border border-[#E2E8F0] rounded-full overflow-x-auto no-scrollbar">
-              {ZONE_TABS.map((z) => (
+      {/* Today's separated caisse summary */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
+          <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
+            <QrCode className="w-3.5 h-3.5 text-[#059669]" />
+            Tables (QR) aujourd’hui
+          </p>
+          <p className="font-mono text-2xl font-bold text-[#065F46] tabular-nums mt-1">
+            {formatMoney(todayStats.tableTotal, currency)}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
+          <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
+            <Store className="w-3.5 h-3.5 text-[#D97706]" />
+            Comptoir aujourd’hui
+          </p>
+          <p className="font-mono text-2xl font-bold text-[#B45309] tabular-nums mt-1">
+            {formatMoney(todayStats.counterTotal, currency)}
+          </p>
+        </div>
+        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
+          <p className="text-xs font-semibold text-[#64748B]">Total caisse du jour</p>
+          <p className="font-mono text-2xl font-bold text-[#1E293B] tabular-nums mt-1">
+            {formatMoney(todayStats.total, currency)}
+          </p>
+        </div>
+      </div>
+
+      {cancelNotice && (
+        <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-4 py-3 rounded-2xl flex items-center justify-between gap-2">
+          <span>{cancelNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCancelNotice(null)}
+            className="underline font-semibold shrink-0"
+          >
+            Fermer
+          </button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium px-4 py-3 rounded-2xl">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* SECTION 1: QR TABLE ORDERS */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-[#065F46] flex items-center gap-2">
+            <QrCode className="w-4 h-4" />
+            Commandes à table (QR) · {pendingTableOrders.length}
+          </h2>
+        </div>
+
+        {pendingTableOrders.length === 0 ? (
+          <div className="bg-white border border-[#E2E8F0] rounded-3xl p-8 text-center">
+            <div className="w-11 h-11 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center mx-auto mb-2.5">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+            <p className="font-display text-lg font-semibold text-[#1E293B]">
+              Aucune commande à table en attente
+            </p>
+            <p className="text-xs text-[#64748B] mt-1">
+              Lorsqu’un client scanne le QR d’une table et commande, elle apparaît ici.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {pendingTableOrders.map((order) => renderPendingCard(order, false))}
+          </div>
+        )}
+      </section>
+
+      {/* Fallback pending mobile orders (without table) */}
+      {pendingOtherOrders.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-[#92400E] flex items-center gap-2">
+            <Store className="w-4 h-4" />
+            Autres commandes en attente · {pendingOtherOrders.length}
+          </h2>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {pendingOtherOrders.map((order) => renderPendingCard(order, true))}
+          </div>
+        </section>
+      )}
+
+      {/* SECTION 2: COMPACT TABLES STATUS */}
+      <section className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-[#475569]">
+            Tables ({tables.length})
+          </h2>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {ZONES.map((z) => {
+              const active = zoneFilter === z;
+              return (
                 <button
                   key={z}
                   type="button"
-                  onClick={() => setZone(z)}
-                  className={`min-h-[36px] px-4 text-xs font-semibold rounded-full whitespace-nowrap shrink-0 transition-colors ${
-                    zone === z ? 'bg-[#059669] text-white' : 'text-[#64748B] hover:text-[#1E293B]'
+                  onClick={() => setZoneFilter(z)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                    active
+                      ? 'bg-[#065F46] text-white'
+                      : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
                   }`}
                 >
                   {z}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-3 gap-3.5">
-            {filteredTables.map((table) => {
-              const order = getOrderForTable(table);
-              const isNew = order?.status === 'new';
-              const isReady = order?.status === 'ready';
-              const isSelected = order && selectedOrderId === order.id;
-
-              return (
-                <button
-                  key={table.id}
-                  type="button"
-                  onClick={() => order && setSelectedOrderId(order.id)}
-                  disabled={!order}
-                  className={`min-h-[124px] p-4 rounded-3xl border text-left flex flex-col justify-between transition-all ${
-                    isSelected
-                      ? 'bg-[#059669] text-white border-[#059669] shadow-lg'
-                      : isReady
-                      ? 'bg-[#ECFDF5] border-[#10B981] text-[#065F46] shadow-sm hover:-translate-y-0.5'
-                      : isNew
-                      ? 'bg-[#FFFBEB] border-[#F59E0B] text-[#92400E] shadow-sm hover:-translate-y-0.5'
-                      : order
-                      ? 'bg-[#F0F9FF] border-[#7DD3FC] text-[#0C4A6E] shadow-sm'
-                      : 'bg-white border-[#E2E8F0] text-[#64748B] cursor-default'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2 w-full">
-                    <div>
-                      <div className="font-display text-xl font-semibold leading-tight">
-                        {table.name}
-                      </div>
-                      <div className={`text-[11px] mt-0.5 ${isSelected ? 'text-[#D1FAE5]' : 'opacity-70'}`}>
-                        {table.zone} · {table.seats} pl.
-                      </div>
-                    </div>
-                    <Users className="w-4 h-4 shrink-0 opacity-55" />
-                  </div>
-
-                  <div className="pt-3 mt-3 border-t border-current/10 w-full flex items-end justify-between gap-2">
-                    <span className="text-xs font-semibold">
-                      {order ? ORDER_STATUS_LABELS[order.status] : 'Libre'}
-                    </span>
-                    {order && (
-                      <span className="font-mono text-sm font-bold tabular-nums">
-                        {formatMoney(order.total, settings.currency)}
-                      </span>
-                    )}
-                  </div>
                 </button>
               );
             })}
           </div>
         </div>
 
-        {/* Live Delivery Queue */}
-        <div className="xl:col-span-5 space-y-4">
-          <h2 className="font-display text-xl font-semibold text-[#1E293B] flex items-center gap-2">
-            <Truck className="w-5 h-5 text-[#059669]" />
-            <span>À livrer ({liveOrders.length})</span>
-          </h2>
-
-          {liveOrders.length === 0 ? (
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-10 text-center space-y-2">
-              <CheckCircle2 className="w-9 h-9 text-[#059669] mx-auto" />
-              <p className="font-display text-lg font-semibold text-[#1E293B]">Tout est livré</p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {liveOrders.map((order) => {
-                const mins = Math.max(0, Math.floor((Date.now() - timestampToDate(order.createdAt).getTime()) / 60000));
-                const destination = order.deliveryPlace || order.tableName || 'Comptoir';
-                const selected = selectedOrderId === order.id;
-
-                return (
-                  <button
-                    key={order.id}
-                    type="button"
-                    onClick={() => setSelectedOrderId(order.id)}
-                    className={`w-full text-left p-4 rounded-3xl border transition-all space-y-2 ${
-                      selected
-                        ? 'bg-[#059669] text-white border-[#059669] shadow-lg'
-                        : order.status === 'ready'
-                        ? 'bg-[#ECFDF5] border-[#10B981] text-[#065F46]'
-                        : order.status === 'new'
-                        ? 'bg-[#FFFBEB] border-[#F59E0B] text-[#92400E]'
-                        : 'bg-white border-[#E2E8F0] text-[#1E293B] hover:border-[#059669]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-mono font-bold tabular-nums">{order.orderNumber}</span>
-                          <span className="opacity-75">{ORDER_SOURCE_LABELS[order.source]}</span>
-                        </div>
-                        <div className="flex items-center gap-1.5 text-sm font-semibold mt-1">
-                          <MapPin className="w-4 h-4 shrink-0" />
-                          <span className="truncate">{destination}</span>
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="font-mono text-sm font-bold tabular-nums">
-                          {formatMoney(order.total, settings.currency)}
-                        </div>
-                        <div className="text-[11px] flex items-center justify-end gap-1 mt-0.5 opacity-75 tabular-nums">
-                          <Clock className="w-3 h-3" />
-                          <span>{mins} min</span>
-                        </div>
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Bright White Dispatch Modal */}
-      {selectedOrder && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/25 backdrop-blur-xs p-0 sm:p-4">
-          <div className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl border border-[#E2E8F0]">
-            <div className="p-5 border-b border-[#F1F5F9] flex items-start justify-between gap-4">
-              <div>
-                <div className="font-mono text-xs font-semibold text-[#059669] tabular-nums">
-                  {selectedOrder.orderNumber} · {ORDER_SOURCE_LABELS[selectedOrder.source]}
-                </div>
-                <h3 className="font-display text-2xl font-semibold text-[#1E293B] mt-0.5 flex items-center gap-1.5">
-                  <MapPin className="w-5 h-5 text-[#059669] shrink-0" />
-                  <span>{selectedOrder.deliveryPlace || selectedOrder.tableName || 'Comptoir'}</span>
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedOrderId(null)}
-                className="w-9 h-9 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl p-4 space-y-2">
-                {selectedOrder.items.map((it, idx) => (
-                  <div key={`${it.menuItemId}-${idx}`} className="flex justify-between text-sm">
-                    <span className="text-[#1E293B]">
-                      <span className="font-mono text-xs text-[#059669] font-bold mr-2 tabular-nums">
-                        {it.quantity}×
-                      </span>
-                      {it.name}
+        {sortedTables.length === 0 ? (
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 text-center text-xs text-[#64748B]">
+            Aucune table dans cette zone.
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+            {sortedTables.map((table) => {
+              const activeOrder = pendingByTableId.get(table.id);
+              const occupied = Boolean(activeOrder);
+              const callingWaiter = table.status === 'bill';
+              return (
+                <button
+                  key={table.id}
+                  type="button"
+                  disabled={!occupied && !callingWaiter}
+                  onClick={() => handleSelectTable(table)}
+                  className={`text-left rounded-2xl border p-3.5 transition-all ${
+                    callingWaiter
+                      ? 'bg-[#FFFBEB] border-[#F59E0B] ring-2 ring-[#F59E0B]/30 hover:shadow-md cursor-pointer'
+                      : occupied
+                      ? 'bg-[#ECFDF5] border-[#059669] hover:shadow-md cursor-pointer'
+                      : 'bg-white border-[#E2E8F0] opacity-85 cursor-default'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display font-semibold text-sm text-[#1E293B] truncate">
+                      {table.name}
                     </span>
-                    <span className="font-mono tabular-nums text-[#475569]">
-                      {formatMoney(it.price * it.quantity, settings.currency)}
+                    <span className="inline-flex items-center gap-0.5 text-[11px] text-[#64748B] shrink-0">
+                      <Users className="w-3 h-3" />
+                      {table.seats}
                     </span>
                   </div>
-                ))}
-                {selectedOrder.notes && (
-                  <p className="text-xs text-[#92400E] bg-[#FFFBEB] p-2.5 rounded-xl mt-2">
-                    {selectedOrder.notes}
-                  </p>
-                )}
-                <div className="flex justify-between pt-3 border-t border-[#E2E8F0] font-bold text-base text-[#1E293B]">
-                  <span>Total</span>
-                  <span className="font-mono text-[#065F46] tabular-nums">
-                    {formatMoney(selectedOrder.total, settings.currency)}
-                  </span>
-                </div>
-              </div>
+                  <div className="mt-2">
+                    {callingWaiter && (
+                      <div className="flex items-center gap-1 text-[11px] font-bold text-[#B45309] mb-1">
+                        <BellRing className="w-3 h-3 animate-bounce" />
+                        <span>Appel serveur ! (Compris)</span>
+                      </div>
+                    )}
+                    {activeOrder ? (
+                      <div className="space-y-0.5">
+                        <span className="block text-[11px] font-semibold text-[#065F46]">
+                          Commande QR en cours
+                        </span>
+                        <span className="block font-mono text-xs font-bold text-[#059669] tabular-nums">
+                          {formatMoney(activeOrder.total, currency)}
+                        </span>
+                      </div>
+                    ) : !callingWaiter ? (
+                      <span className="text-[11px] font-medium text-[#64748B]">
+                        Libre
+                      </span>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
-              <div className="grid grid-cols-2 gap-2">
-                {selectedOrder.status === 'new' && (
-                  <button
-                    type="button"
-                    disabled={busyId === selectedOrder.id}
-                    onClick={() => handleStatus(selectedOrder, 'preparing')}
-                    className="min-h-[44px] rounded-full bg-[#EFF6FF] border border-[#93C5FD] text-[#1D4ED8] text-xs font-semibold flex items-center justify-center gap-1.5"
-                  >
-                    <ChefHat className="w-4 h-4" />
-                    <span>Préparer</span>
-                  </button>
-                )}
-                {(selectedOrder.status === 'new' || selectedOrder.status === 'preparing') && (
-                  <button
-                    type="button"
-                    disabled={busyId === selectedOrder.id}
-                    onClick={() => handleStatus(selectedOrder, 'ready')}
-                    className="min-h-[44px] rounded-full bg-[#FFFBEB] border border-[#F59E0B] text-[#92400E] text-xs font-semibold flex items-center justify-center gap-1.5"
-                  >
-                    <Truck className="w-4 h-4" />
-                    <span>Prête</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#F1F5F9]">
-                {PAID_METHODS.map((method) => (
-                  <button
-                    key={method}
-                    type="button"
-                    disabled={busyId === selectedOrder.id}
-                    onClick={() => handleDeliverAndPay(selectedOrder, method)}
-                    className="min-h-[44px] rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[#047857] transition-colors"
-                  >
-                    {METHOD_ICONS[method]}
-                    <span>{PAYMENT_LABELS[method]}</span>
-                  </button>
-                ))}
-              </div>
+      {/* SECTION 3: RECENT SALES SEPARATED (TABLES QR vs COMPTOIR) */}
+      <section className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-[#475569]">
+            Dernières ventes encaissées
+          </h2>
+          <div className="flex items-center gap-1.5">
+            {([
+              { id: 'all', label: 'Toutes' },
+              { id: 'table', label: 'Tables (QR)' },
+              { id: 'counter', label: 'Comptoir' },
+            ] as const).map((f) => (
               <button
+                key={f.id}
                 type="button"
-                disabled={busyId === selectedOrder.id}
-                onClick={() => handleStatus(selectedOrder, 'served')}
-                className="w-full min-h-[42px] rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#334155] hover:bg-[#F8FAFC] flex items-center justify-center gap-1.5"
+                onClick={() => setHistoryFilter(f.id)}
+                className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                  historyFilter === f.id
+                    ? 'bg-[#065F46] text-white'
+                    : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
+                }`}
               >
-                <Receipt className="w-3.5 h-3.5" />
-                <span>Marquer livrée</span>
+                {f.label}
               </button>
-            </div>
+            ))}
           </div>
         </div>
+
+        {filteredInvoices.length === 0 ? (
+          <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 text-center text-xs text-[#64748B]">
+            Aucune vente dans cette catégorie.
+          </div>
+        ) : (
+          <div className="bg-white border border-[#E2E8F0] rounded-3xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                    <th className="py-2.5 px-4">Type</th>
+                    <th className="py-2.5 px-4">Origine</th>
+                    <th className="py-2.5 px-4">Paiement</th>
+                    <th className="py-2.5 px-4 text-right">Montant</th>
+                    <th className="py-2.5 px-4 text-right">Reçu</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9] text-sm">
+                  {filteredInvoices.map((inv) => {
+                    const isTable = isTableQrInvoice(inv);
+                    return (
+                      <tr key={inv.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                              isTable
+                                ? 'bg-[#ECFDF5] text-[#065F46]'
+                                : 'bg-[#FEF3C7] text-[#92400E]'
+                            }`}
+                          >
+                            {isTable ? 'QR Table' : 'Comptoir'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-xs font-medium text-[#1E293B] whitespace-nowrap">
+                          {inv.tableName || 'Comptoir'}
+                        </td>
+                        <td className="py-2.5 px-4 text-xs text-[#475569] whitespace-nowrap">
+                          {PAYMENT_LABELS[inv.paymentMethod]}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono text-xs font-bold text-[#065F46] tabular-nums text-right whitespace-nowrap">
+                          {formatMoney(inv.total, currency)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => onViewReceipt(inv, ordersById.get(inv.orderId))}
+                            className="inline-flex items-center gap-1 px-3 py-1 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] hover:border-[#059669] hover:text-[#065F46]"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>Reçu</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {counterModalOpen && (
+        <CounterSaleModal
+          menuItems={menuItems}
+          categories={categories}
+          dishCategoryLabels={dishCategoryLabels}
+          settings={settings}
+          onCompleteSale={onDirectCounterSale}
+          onClose={() => setCounterModalOpen(false)}
+          onReceiptReady={(invoice, order) => onViewReceipt(invoice, order)}
+        />
+      )}
+
+      {rapportZOpen && (
+        <RapportZModal
+          invoices={invoices}
+          orders={orders}
+          settings={settings}
+          onClose={() => setRapportZOpen(false)}
+        />
       )}
     </div>
   );

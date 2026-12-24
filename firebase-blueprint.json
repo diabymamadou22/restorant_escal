@@ -31,7 +31,7 @@
       "type": "object",
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "category": { "type": "string", "enum": ["Plats", "Burgers", "Pizzas", "Bowls", "Desserts", "Boissons"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 40 },
         "price": { "type": "number" },
         "description": { "type": "string", "maxLength": 240 },
         "imageUrl": { "type": "string", "maxLength": 500 },
