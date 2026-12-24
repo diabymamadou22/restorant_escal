@@ -110,6 +110,12 @@ export const CashierView: React.FC<CashierViewProps> = ({
 
   const currency = settings.currency || 'XOF';
 
+  // Any order that already has an invoice is considered validated & in history
+  const paidOrderIds = useMemo(
+    () => new Set(invoices.map((inv) => inv.orderId)),
+    [invoices]
+  );
+
   // Separate incoming table QR orders (pending validation & receipt)
   const pendingTableOrders = useMemo(
     () =>
@@ -117,10 +123,11 @@ export const CashierView: React.FC<CashierViewProps> = ({
         .filter(
           (o) =>
             ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
+            !paidOrderIds.has(o.id) &&
             isTableQrOrder(o)
         )
         .sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0)),
-    [orders]
+    [orders, paidOrderIds]
   );
 
   // Any other pending order (fallback safety if a guest opened menu without a table)
@@ -130,10 +137,11 @@ export const CashierView: React.FC<CashierViewProps> = ({
         .filter(
           (o) =>
             ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
+            !paidOrderIds.has(o.id) &&
             !isTableQrOrder(o)
         )
         .sort((a, b) => (toDate(a.createdAt)?.getTime() || 0) - (toDate(b.createdAt)?.getTime() || 0)),
-    [orders]
+    [orders, paidOrderIds]
   );
 
   const pendingByTableId = useMemo(() => {
@@ -168,7 +176,7 @@ export const CashierView: React.FC<CashierViewProps> = ({
           if (historyFilter === 'counter') return !isTableQrInvoice(inv);
           return true;
         })
-        .slice(0, 20),
+        .slice(0, 50),
     [invoices, historyFilter]
   );
 
@@ -194,6 +202,9 @@ export const CashierView: React.FC<CashierViewProps> = ({
       const invoice = await onMarkDeliveredAndPaid(order, matchedTable, method);
       if (invoice) {
         if (selectedOrderId === order.id) setSelectedOrderId(null);
+        setCancelNotice(
+          `Commande ${order.orderNumber} validée et déplacée dans l’historique.`
+        );
         onViewReceipt(invoice, { ...order, status: 'paid', paymentMethod: method });
       }
     } catch (err) {

@@ -20,7 +20,25 @@ const ZONES: TableZone[] = ['Salle', 'Terrasse', 'Comptoir'];
 const QR_BASE_URL_KEY = 'tf_public_qr_base_url_v1';
 
 function normalizeBaseUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+function isValidHttpOrigin(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function toPublicOrigin(origin: string): string {
@@ -37,15 +55,25 @@ function isAiStudioPreviewUrl(url: string): boolean {
 
 function getDefaultPublicBaseUrl(): string {
   if (typeof window === 'undefined') return '';
+  const currentOrigin = normalizeBaseUrl(window.location.origin);
+  const currentIsPreview = isAiStudioPreviewUrl(currentOrigin);
+
   try {
     const saved = window.localStorage.getItem(QR_BASE_URL_KEY);
-    if (saved && /^https?:\/\//i.test(saved) && !isPrivateDevUrl(saved)) {
-      return normalizeBaseUrl(saved);
+    const normalizedSaved = saved ? normalizeBaseUrl(saved) : '';
+    if (
+      normalizedSaved &&
+      isValidHttpOrigin(normalizedSaved) &&
+      !isPrivateDevUrl(normalizedSaved) &&
+      // Never let an old ais-pre preview URL override a real published domain
+      (currentIsPreview || !isAiStudioPreviewUrl(normalizedSaved))
+    ) {
+      return normalizedSaved;
     }
   } catch {
     // ignore
   }
-  return normalizeBaseUrl(toPublicOrigin(window.location.origin));
+  return currentIsPreview ? toPublicOrigin(currentOrigin) : currentOrigin;
 }
 
 export interface TableFormPayload {
@@ -83,6 +111,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   const [tiles, setTiles] = useState<QrTile[]>([]);
   const [zoneFilter, setZoneFilter] = useState<'Toutes' | TableZone>('Toutes');
   const [qrBaseUrl, setQrBaseUrl] = useState<string>(() => getDefaultPublicBaseUrl());
+  const [qrBaseDraft, setQrBaseDraft] = useState<string>(() => getDefaultPublicBaseUrl());
   const [showUrlEditor, setShowUrlEditor] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [printOnlyId, setPrintOnlyId] = useState<string | null>(null);
@@ -103,7 +132,8 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
 
   useEffect(() => {
     let active = true;
-    const base = normalizeBaseUrl(qrBaseUrl) || getDefaultPublicBaseUrl();
+    const normalized = normalizeBaseUrl(qrBaseUrl);
+    const base = isValidHttpOrigin(normalized) ? normalized : getDefaultPublicBaseUrl();
 
     const generateAll = async () => {
       const sorted = [...tables].sort((a, b) => a.number - b.number);
@@ -112,8 +142,8 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
         const url = `${base}/?menu=1&table=${encodeURIComponent(t.id)}&name=${encodeURIComponent(t.name)}`;
         try {
           const dataUrl = await QRCode.toDataURL(url, {
-            width: 420,
-            margin: 3,
+            width: 480,
+            margin: 4,
             errorCorrectionLevel: 'M',
             color: { dark: '#000000', light: '#FFFFFF' },
           });
@@ -139,11 +169,27 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   }, [tables, qrBaseUrl]);
 
   const saveBaseUrl = (value: string) => {
-    const clean = normalizeBaseUrl(value);
-    setQrBaseUrl(clean);
+    setQrBaseDraft(value);
+    const rawTrimmed = value.trim();
+    if (!rawTrimmed) {
+      const fallback = getDefaultPublicBaseUrl();
+      setQrBaseUrl(fallback);
+      try {
+        window.localStorage.removeItem(QR_BASE_URL_KEY);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const clean = normalizeBaseUrl(rawTrimmed);
+    if (!isValidHttpOrigin(clean)) return;
+
+    const finalOrigin = isPrivateDevUrl(clean) ? toPublicOrigin(clean) : clean;
+    setQrBaseUrl(finalOrigin);
     try {
-      if (clean && /^https?:\/\//i.test(clean)) {
-        window.localStorage.setItem(QR_BASE_URL_KEY, clean);
+      if (!isPrivateDevUrl(finalOrigin)) {
+        window.localStorage.setItem(QR_BASE_URL_KEY, finalOrigin);
       } else {
         window.localStorage.removeItem(QR_BASE_URL_KEY);
       }
@@ -368,8 +414,9 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="url"
-                value={qrBaseUrl}
+                value={qrBaseDraft}
                 onChange={(e) => saveBaseUrl(e.target.value)}
+                onBlur={() => setQrBaseDraft(qrBaseUrl)}
                 placeholder="https://votre-application-publiee.app"
                 className="flex-1 min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] text-xs font-mono text-[#1E293B]"
               />
@@ -382,7 +429,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
               </button>
             </div>
             <p className="text-[11px] text-[#64748B]">
-              Collez l’adresse publique obtenue après publication. Tous vos QR codes se régénèrent aussitôt.
+              Collez l’adresse publique obtenue après publication (ex. <span className="font-mono">https://mon-resto.vercel.app</span>). Seul le domaine est conservé et tous vos QR codes se régénèrent aussitôt.
             </p>
           </div>
         )}
@@ -459,7 +506,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
         </div>
       ) : (
         <div
-          className={`grid gap-5 ${
+          className={`print-area qr-grid grid gap-5 ${
             printOnlyId
               ? 'grid-cols-1 max-w-sm mx-auto'
               : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'

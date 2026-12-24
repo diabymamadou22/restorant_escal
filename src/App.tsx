@@ -111,7 +111,11 @@ function getInitialUrlParams() {
   if (typeof window === 'undefined') {
     return { isMenuLink: false, tableId: null, tableName: null };
   }
-  const params = new URLSearchParams(window.location.search);
+  let search = window.location.search;
+  if (!search && window.location.hash.includes('?')) {
+    search = window.location.hash.slice(window.location.hash.indexOf('?'));
+  }
+  const params = new URLSearchParams(search);
   const isMenuLink = params.get('menu') === '1' || params.has('table');
   const tableId = params.get('table');
   return {
@@ -395,11 +399,19 @@ function RestaurantApp() {
       onSnapshot(
         query(collection(db, 'invoices'), where('total', '>=', 0), limit(140)),
         (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) }));
+          const list = snap.docs.map((d) => {
+            const raw = d.data() as Omit<Invoice, 'id'>;
+            const issuedAt = raw.issuedAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+            return { id: d.id, ...raw, issuedAt };
+          });
           list.sort((a, b) => {
-            const ta = (a.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
-            const tb = (b.issuedAt as { toMillis?: () => number })?.toMillis?.() || 0;
-            return tb - ta;
+            const getMs = (val: unknown) => {
+              if (!val) return 0;
+              if (val instanceof Date) return val.getTime();
+              const maybe = val as { toMillis?: () => number };
+              return typeof maybe.toMillis === 'function' ? maybe.toMillis() : 0;
+            };
+            return getMs(b.issuedAt) - getMs(a.issuedAt);
           });
           setInvoices(list);
         },
@@ -571,6 +583,29 @@ function RestaurantApp() {
       issuedAt: serverTimestamp(),
     };
 
+    const localInvoice: Invoice = { id: invoiceId, ...invoicePayload, issuedAt: new Date() };
+    const previousOrder = order;
+
+    // Immediately move order out of active list and prepend to history
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === order.id
+          ? { ...o, status: 'paid', paymentMethod: method, updatedAt: new Date() }
+          : o
+      )
+    );
+    setInvoices((prev) => [
+      localInvoice,
+      ...prev.filter((inv) => inv.id !== invoiceId && inv.orderId !== order.id),
+    ]);
+    if (table) {
+      setTables((prev) =>
+        prev.map((t) =>
+          t.id === table.id ? { ...t, status: 'free', currentOrderId: '' } : t
+        )
+      );
+    }
+
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'orders', order.id), {
@@ -589,14 +624,30 @@ function RestaurantApp() {
         });
       }
       await batch.commit();
-      return { id: invoiceId, ...invoicePayload, issuedAt: new Date() };
+      return localInvoice;
     } catch (error) {
+      // Revert optimistic move if Firestore rejects the write
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? previousOrder : o))
+      );
+      setInvoices((prev) => prev.filter((inv) => inv.id !== invoiceId));
+      if (table) {
+        setTables((prev) =>
+          prev.map((t) => (t.id === table.id ? table : t))
+        );
+      }
       handleFirestoreError(error, OperationType.WRITE, `invoices/${invoiceId}`);
     }
   };
 
   const handleCancelOrder = async (order: Order): Promise<void> => {
     if (!staffUnlocked) return;
+    const previousOrder = order;
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === order.id ? { ...o, status: 'cancelled', updatedAt: new Date() } : o
+      )
+    );
     try {
       const batch = writeBatch(db);
       batch.update(doc(db, 'orders', order.id), {
@@ -625,6 +676,9 @@ function RestaurantApp() {
       });
       await batch.commit();
     } catch (error) {
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? previousOrder : o))
+      );
       handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
     }
   };

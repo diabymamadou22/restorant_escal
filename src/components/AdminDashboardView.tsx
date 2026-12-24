@@ -188,16 +188,25 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   });
   const [cashierIsDefault, setCashierIsDefault] = useState(() => isUsingDefaultPin('cashier'));
 
+  const paidOrderIds = useMemo(
+    () => new Set(invoices.map((inv) => inv.orderId)),
+    [invoices]
+  );
+
   const pendingOrders = useMemo(
     () =>
       orders
-        .filter((o) => ['new', 'preparing', 'ready', 'served'].includes(o.status))
+        .filter(
+          (o) =>
+            ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
+            !paidOrderIds.has(o.id)
+        )
         .sort((a, b) => {
           const ta = toDate(a.createdAt)?.getTime() || 0;
           const tb = toDate(b.createdAt)?.getTime() || 0;
           return ta - tb;
         }),
-    [orders]
+    [orders, paidOrderIds]
   );
 
   const ordersById = useMemo(() => {
@@ -262,6 +271,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         : undefined;
       const invoice = await onMarkDeliveredAndPaid(order, matchedTable, method);
       if (invoice) {
+        setOrderNotice({
+          type: 'ok',
+          text: `Commande ${order.orderNumber} validée et déplacée dans l’historique.`,
+        });
         onViewReceipt(invoice, { ...order, status: 'paid', paymentMethod: method });
       }
     } catch (err) {

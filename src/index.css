@@ -82,4 +82,10 @@
     max-width: 148mm !important;
     padding: 8mm !important;
   }
+  .print-area.qr-grid {
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    padding: 6mm !important;
+  }
 }
