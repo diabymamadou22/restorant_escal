@@ -155,4 +155,4 @@ export interface RestaurantSettings {
 
 export type AppView = 'menu' | 'cashier' | 'kitchen' | 'admin';
 
-export type AdminTab = 'overview' | 'delivered' | 'inventory' | 'qr' | 'loyalty' | 'delivery' | 'staff' | 'invoices';
+export type AdminTab = 'overview' | 'recettes' | 'delivered' | 'inventory' | 'qr' | 'loyalty' | 'delivery' | 'staff' | 'invoices';

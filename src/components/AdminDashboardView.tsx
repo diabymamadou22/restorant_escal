@@ -1,16 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Download,
   Gift,
   MapPin,
   Minus,
+  Pencil,
   Plus,
   Printer,
   Truck,
   UserPlus,
-  UtensilsCrossed,
 } from 'lucide-react';
 import {
   Bar,
@@ -28,7 +29,6 @@ import type {
   InventoryLog,
   Invoice,
   LoyaltyCustomer,
-  MenuCategory,
   MenuItem,
   Order,
   OrderSource,
@@ -39,7 +39,6 @@ import type {
 } from '../types';
 import {
   formatMoney,
-  MENU_CATEGORIES,
   ORDER_SOURCE_LABELS,
   ORDER_STATUS_LABELS,
   PAYMENT_LABELS,
@@ -48,6 +47,8 @@ import {
 import { timestampToDate } from '../lib/firebase';
 import { DishImage } from './DishImage';
 import { QrCodeHub } from './QrCodeHub';
+import { DishEditorModal, type DishFormPayload } from './DishEditorModal';
+import { RecettesView } from './RecettesView';
 
 interface AdminDashboardViewProps {
   tab: AdminTab;
@@ -66,7 +67,7 @@ interface AdminDashboardViewProps {
   onOpenGuestMenu: (table?: DiningTable) => void;
   onAdjustStock: (item: MenuItem, delta: number, reason: string) => Promise<void>;
   onToggleItemAvailable: (item: MenuItem) => Promise<void>;
-  onAddMenuItem: (item: Omit<MenuItem, 'id' | 'updatedAt'>) => Promise<void>;
+  onSaveMenuItem: (payload: DishFormPayload) => Promise<{ localImageOnly?: boolean } | void>;
   onAddCustomer: (displayName: string, memberCode: string, phone?: string) => Promise<void>;
   onAddReward: (reward: Omit<Reward, 'id' | 'updatedAt'>) => Promise<void>;
   onBonusPoints: (customer: LoyaltyCustomer, pts: number) => Promise<void>;
@@ -79,9 +80,10 @@ interface AdminDashboardViewProps {
 
 const ADMIN_TABS: { key: AdminTab; label: string }[] = [
   { key: 'overview', label: 'Aperçu global' },
+  { key: 'recettes', label: 'Recettes' },
+  { key: 'inventory', label: 'Plats & Stocks' },
   { key: 'delivered', label: 'Commandes livrées' },
   { key: 'qr', label: 'Codes QR' },
-  { key: 'inventory', label: 'Stocks & Carte' },
   { key: 'loyalty', label: 'Fidélité' },
   { key: 'delivery', label: 'Livraisons' },
   { key: 'staff', label: 'Équipe & Rôles' },
@@ -105,7 +107,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onOpenGuestMenu,
   onAdjustStock,
   onToggleItemAvailable,
-  onAddMenuItem,
+  onSaveMenuItem,
   onAddCustomer,
   onAddReward,
   onBonusPoints,
@@ -115,13 +117,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onUpdateSettings,
   onViewReceipt,
 }) => {
-  const [newDish, setNewDish] = useState({
-    name: '',
-    category: 'Plats' as MenuCategory,
-    price: '14',
-    stock: '20',
-    description: '',
-  });
+  const [dishModalOpen, setDishModalOpen] = useState(false);
+  const [editingDish, setEditingDish] = useState<MenuItem | null>(null);
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberPhone, setNewMemberPhone] = useState('');
   const [newRewardTitle, setNewRewardTitle] = useState('');
@@ -184,9 +181,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     };
   }, [invoices, orders, menuItems]);
 
-  const exportInvoicesCsv = () => {
+  const exportInvoicesCsv = (targetInvoices: Invoice[] = invoices) => {
     const header = 'Numero,Date,Canal,Table,HT,TVA,Remise,TTC,Paiement\n';
-    const rows = invoices.map((inv) => {
+    const rows = targetInvoices.map((inv) => {
       const d = timestampToDate(inv.issuedAt).toISOString();
       return [
         inv.invoiceNumber,
@@ -204,9 +201,19 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `factures-table-et-feu-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `recettes-table-et-feu-${new Date().toISOString().slice(0, 10)}.csv`;
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  const openAddDish = () => {
+    setEditingDish(null);
+    setDishModalOpen(true);
+  };
+
+  const openEditDish = (item: MenuItem) => {
+    setEditingDish(item);
+    setDishModalOpen(true);
   };
 
   return (
@@ -215,11 +222,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         <h1 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight">
           Administration
         </h1>
-        {notice && (
-          <div className="text-xs font-medium text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] px-4 py-2 rounded-full shrink-0">
-            {notice}
-          </div>
-        )}
+        <div className="flex items-center gap-3 flex-wrap">
+          {notice && (
+            <div className="text-xs font-medium text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] px-4 py-2 rounded-full shrink-0">
+              {notice}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={openAddDish}
+            className="min-h-[44px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center gap-2 shrink-0 shadow-sm whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Ajouter un plat</span>
+          </button>
+        </div>
       </div>
 
       {/* Sub-navigation */}
@@ -239,6 +256,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           </button>
         ))}
       </div>
+
+      {/* RECETTES TAB */}
+      {tab === 'recettes' && (
+        <RecettesView
+          invoices={invoices}
+          orders={orders}
+          menuItems={menuItems}
+          settings={settings}
+          onViewReceipt={onViewReceipt}
+          onExportCsv={(filtered) => exportInvoicesCsv(filtered)}
+        />
+      )}
 
       {/* DELIVERED ORDERS TAB (Admin sees everything once delivered) */}
       {tab === 'delivered' && (() => {
@@ -346,15 +375,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       {tab === 'overview' && (
         <div className="space-y-6">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-5">
-              <div className="text-xs text-[#64748B]">Chiffre d’affaires du jour</div>
-              <div className="font-mono text-2xl font-semibold text-[#1E293B] mt-2 tabular-nums">
+            <button
+              type="button"
+              onClick={() => onTabChange('recettes')}
+              className="text-left bg-white border border-[#E2E8F0] hover:border-[#059669] rounded-3xl p-5 transition-colors group"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-[#64748B]">
+                <span>Recette du jour</span>
+                <ArrowRight className="w-3.5 h-3.5 text-[#059669] group-hover:translate-x-0.5 transition-transform" />
+              </div>
+              <div className="font-mono text-2xl font-semibold text-[#065F46] mt-2 tabular-nums">
                 {formatMoney(metrics.todayRevenue, settings.currency)}
               </div>
               <div className="text-xs text-[#64748B] mt-1 tabular-nums">
                 {metrics.todayCount} facture{metrics.todayCount > 1 ? 's' : ''} émise{metrics.todayCount > 1 ? 's' : ''}
               </div>
-            </div>
+            </button>
 
             <div className="bg-white border border-[#E2E8F0] rounded-3xl p-5">
               <div className="text-xs text-[#64748B]">Ticket moyen</div>
@@ -488,170 +524,127 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </div>
       )}
 
-      {/* INVENTORY TAB */}
+      {/* INVENTORY & MENU TAB */}
       {tab === 'inventory' && (
         <div className="space-y-6">
           <div className="bg-white border border-[#E2E8F0] rounded-3xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between">
-              <h2 className="font-display text-lg font-semibold text-[#1E293B]">
-                Suivi des stocks en temps réel
-              </h2>
-              <span className="text-xs text-[#64748B] tabular-nums">{menuItems.length} articles</span>
-            </div>
-
-            <div className="divide-y divide-[#F1F5F9]">
-              {menuItems.map((item) => {
-                const isLow = item.stock <= item.lowStockThreshold;
-                return (
-                  <div
-                    key={item.id}
-                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#F8FAFC]/60 transition-colors"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <DishImage
-                        src={item.imageUrl}
-                        alt={item.name}
-                        category={item.category}
-                        className="w-12 h-12 rounded-full shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-[#1E293B] truncate flex items-center gap-2">
-                          <span>{item.name}</span>
-                          {isLow && (
-                            <span className="inline-flex items-center gap-1 text-xs font-medium text-[#B91C1C]">
-                              <AlertTriangle className="w-3.5 h-3.5" />
-                              Stock bas
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-[#64748B] tabular-nums">
-                          {item.category} · {formatMoney(item.price, settings.currency)} · Seuil d’alerte {item.lowStockThreshold}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => onAdjustStock(item, -1, 'Sortie manuelle')}
-                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full border border-[#CBD5E1] bg-white hover:bg-[#F5F5F4]"
-                        aria-label="Retirer 1"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
-                      <span className={`font-mono text-sm font-semibold w-14 text-center tabular-nums ${isLow ? 'text-[#B91C1C]' : 'text-[#1E293B]'}`}>
-                        {item.stock}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onAdjustStock(item, 1, 'Ajustement manuel')}
-                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full border border-[#CBD5E1] bg-white hover:bg-[#F5F5F4]"
-                        aria-label="Ajouter 1"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onAdjustStock(item, 10, 'Réapprovisionnement')}
-                        className="min-h-[38px] px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium hover:bg-[#F5F5F4]"
-                      >
-                        +10
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onToggleItemAvailable(item)}
-                        className={`min-h-[38px] px-3 rounded-full text-xs font-medium border transition-colors ${
-                          item.available
-                            ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
-                            : 'bg-[#F5F5F4] border-[#CBD5E1] text-[#64748B]'
-                        }`}
-                      >
-                        {item.available ? 'Actif' : 'En pause'}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Add new dish */}
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!newDish.name.trim()) return;
-              await onAddMenuItem({
-                name: newDish.name.trim(),
-                category: newDish.category,
-                price: Math.max(0, Number(newDish.price) || 0),
-                stock: Math.max(0, Number(newDish.stock) || 0),
-                lowStockThreshold: 5,
-                unit: 'portions',
-                prepMinutes: 10,
-                description: newDish.description.trim(),
-                available: true,
-              });
-              setNewDish({ name: '', category: 'Plats', price: '14', stock: '20', description: '' });
-              showNotice('Article ajouté à la carte.');
-            }}
-            className="bg-white border border-[#E2E8F0] rounded-3xl p-5 space-y-4"
-          >
-            <div className="flex items-center gap-2">
-              <UtensilsCrossed className="w-4 h-4 text-[#059669]" />
-              <h3 className="font-display text-lg font-semibold text-[#1E293B]">Ajouter un plat à la carte</h3>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-              <input
-                type="text"
-                required
-                value={newDish.name}
-                onChange={(e) => setNewDish((d) => ({ ...d, name: e.target.value }))}
-                placeholder="Nom du plat"
-                className="lg:col-span-2 min-h-[42px] px-3 rounded-full border border-[#CBD5E1] text-sm"
-              />
-              <select
-                value={newDish.category}
-                onChange={(e) => setNewDish((d) => ({ ...d, category: e.target.value as MenuCategory }))}
-                className="min-h-[42px] px-3 rounded-full border border-[#CBD5E1] text-sm bg-white"
-              >
-                {MENU_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-              <input
-                type="number"
-                step="0.5"
-                min="0"
-                value={newDish.price}
-                onChange={(e) => setNewDish((d) => ({ ...d, price: e.target.value }))}
-                placeholder="Prix TTC"
-                className="min-h-[42px] px-3 rounded-full border border-[#CBD5E1] text-sm font-mono tabular-nums"
-              />
-              <input
-                type="number"
-                min="0"
-                value={newDish.stock}
-                onChange={(e) => setNewDish((d) => ({ ...d, stock: e.target.value }))}
-                placeholder="Stock initial"
-                className="min-h-[42px] px-3 rounded-full border border-[#CBD5E1] text-sm font-mono tabular-nums"
-              />
-            </div>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <input
-                type="text"
-                value={newDish.description}
-                onChange={(e) => setNewDish((d) => ({ ...d, description: e.target.value }))}
-                placeholder="Courte description (ingrédients, allergènes...)"
-                className="flex-1 min-h-[42px] px-3 rounded-full border border-[#CBD5E1] text-sm"
-              />
+            <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-[#1E293B]">
+                  Plats, photos &amp; stocks
+                </h2>
+                <p className="text-xs text-[#64748B] tabular-nums">
+                  {menuItems.length} article{menuItems.length > 1 ? 's' : ''} sur la carte
+                </p>
+              </div>
               <button
-                type="submit"
-                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-medium hover:bg-[#047857]"
+                type="button"
+                onClick={openAddDish}
+                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shrink-0 self-start sm:self-auto"
               >
-                Ajouter à la carte
+                <Plus className="w-4 h-4" />
+                <span>Ajouter un plat avec photo</span>
               </button>
             </div>
-          </form>
+
+            {menuItems.length === 0 ? (
+              <div className="p-12 text-center space-y-3">
+                <p className="text-sm text-[#64748B]">Aucun plat sur la carte pour le moment.</p>
+                <button
+                  type="button"
+                  onClick={openAddDish}
+                  className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] inline-flex items-center gap-2"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Ajouter mon premier plat</span>
+                </button>
+              </div>
+            ) : (
+              <div className="divide-y divide-[#F1F5F9]">
+                {menuItems.map((item) => {
+                  const isLow = item.stock <= item.lowStockThreshold;
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#F8FAFC]/60 transition-colors"
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <DishImage
+                          src={item.imageUrl}
+                          alt={item.name}
+                          category={item.category}
+                          className="w-16 h-12 rounded-xl shrink-0 border border-[#E2E8F0]"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-[#1E293B] truncate flex items-center gap-2">
+                            <span className="truncate">{item.name}</span>
+                            {isLow && (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-[#B91C1C] shrink-0">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                Stock bas
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-[#64748B] tabular-nums">
+                            {item.category} · {formatMoney(item.price, settings.currency)}
+                            {item.prepMinutes ? ` · ${item.prepMinutes} min` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => openEditDish(item)}
+                          className="min-h-[38px] px-3.5 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium text-[#1E293B] hover:border-[#059669] hover:text-[#065F46] flex items-center gap-1.5 transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Modifier</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onAdjustStock(item, -1, 'Sortie manuelle')}
+                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full border border-[#CBD5E1] bg-white hover:bg-[#F5F5F4]"
+                          aria-label="Retirer 1"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+                        <span className={`font-mono text-sm font-semibold w-10 text-center tabular-nums ${isLow ? 'text-[#B91C1C]' : 'text-[#1E293B]'}`}>
+                          {item.stock}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onAdjustStock(item, 1, 'Ajustement manuel')}
+                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-full border border-[#CBD5E1] bg-white hover:bg-[#F5F5F4]"
+                          aria-label="Ajouter 1"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onAdjustStock(item, 10, 'Réapprovisionnement')}
+                          className="min-h-[38px] px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium hover:bg-[#F5F5F4]"
+                        >
+                          +10
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onToggleItemAvailable(item)}
+                          className={`min-h-[38px] px-3 rounded-full text-xs font-medium border transition-colors ${
+                            item.available
+                              ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+                              : 'bg-[#F5F5F4] border-[#CBD5E1] text-[#64748B]'
+                          }`}
+                        >
+                          {item.available ? 'Actif' : 'En pause'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {inventoryLogs.length > 0 && (
             <div className="bg-white border border-[#E2E8F0] rounded-3xl p-5 space-y-3">
@@ -1057,7 +1050,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </h2>
             <button
               type="button"
-              onClick={exportInvoicesCsv}
+              onClick={() => exportInvoicesCsv(invoices)}
               className="min-h-[38px] px-3.5 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium flex items-center gap-2 hover:bg-[#F8FAFC]"
             >
               <Download className="w-4 h-4 text-[#059669]" />
@@ -1122,6 +1115,24 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
           )}
         </div>
+      )}
+      {dishModalOpen && (
+        <DishEditorModal
+          initialItem={editingDish}
+          currency={settings.currency}
+          onClose={() => {
+            setDishModalOpen(false);
+            setEditingDish(null);
+          }}
+          onSave={async (payload) => {
+            const res = await onSaveMenuItem(payload);
+            if (res && res.localImageOnly) {
+              showNotice('Plat enregistré. Photo gardée sur cet appareil (déployez les règles Firestore pour la sync multi-appareils).');
+            } else {
+              showNotice(payload.id ? 'Plat mis à jour.' : 'Plat ajouté à la carte.');
+            }
+          }}
+        />
       )}
     </div>
   );

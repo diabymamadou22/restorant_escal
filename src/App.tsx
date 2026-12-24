@@ -69,6 +69,8 @@ import { KitchenDisplayView } from './components/KitchenDisplayView';
 import { AdminDashboardView } from './components/AdminDashboardView';
 import { ReceiptModal } from './components/ReceiptModal';
 import { PasscodeModal } from './components/PasscodeModal';
+import type { DishFormPayload } from './components/DishEditorModal';
+import { makeDishImageRef, setCachedDishImage } from './lib/imageUtils';
 
 function makeOrderNumber(): string {
   return `#${Math.floor(1000 + Math.random() * 8999)}`;
@@ -515,12 +517,57 @@ function RestaurantApp() {
     }
   };
 
-  const handleAddMenuItem = async (item: Omit<MenuItem, 'id' | 'updatedAt'>) => {
-    const id = `dish_${Date.now()}`;
+  const handleSaveMenuItem = async (payload: DishFormPayload): Promise<{ localImageOnly?: boolean }> => {
+    const itemId = payload.id ? sanitizeId(payload.id) : `dish_${Date.now()}`;
+    const imageId = payload.uploadedImage ? sanitizeId(`img_${itemId}_${Date.now()}`) : null;
+    let finalImageUrl = payload.imageUrl?.trim() || undefined;
+
+    if (payload.uploadedImage && imageId) {
+      setCachedDishImage(imageId, payload.uploadedImage.dataUrl);
+      finalImageUrl = makeDishImageRef(imageId);
+    }
+
+    const menuDoc: Record<string, unknown> = {
+      name: payload.name.slice(0, 80),
+      category: payload.category,
+      price: payload.price,
+      stock: payload.stock,
+      lowStockThreshold: payload.lowStockThreshold,
+      unit: payload.unit.slice(0, 20),
+      prepMinutes: payload.prepMinutes,
+      available: payload.available,
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.description) {
+      menuDoc.description = payload.description.slice(0, 240);
+    }
+    if (finalImageUrl) {
+      menuDoc.imageUrl = finalImageUrl.slice(0, 500);
+    }
+
     try {
-      await setDoc(doc(db, 'menuItems', id), { ...item, updatedAt: serverTimestamp() });
+      const batch = writeBatch(db);
+      if (payload.uploadedImage && imageId) {
+        batch.set(doc(db, 'menuImages', imageId), {
+          dataUrl: payload.uploadedImage.dataUrl,
+          mimeType: payload.uploadedImage.mimeType,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.set(doc(db, 'menuItems', itemId), menuDoc);
+      await batch.commit();
+      return {};
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `menuItems/${id}`);
+      const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+      if (payload.uploadedImage && imageId && msg.includes('permission')) {
+        try {
+          await setDoc(doc(db, 'menuItems', itemId), menuDoc);
+          return { localImageOnly: true };
+        } catch (fallbackErr) {
+          handleFirestoreError(fallbackErr, OperationType.WRITE, `menuItems/${itemId}`);
+        }
+      }
+      handleFirestoreError(error, OperationType.WRITE, `menuItems/${itemId}`);
     }
   };
 
@@ -834,7 +881,7 @@ function RestaurantApp() {
             onOpenGuestMenu={openGuestMenuForTable}
             onAdjustStock={handleAdjustStock}
             onToggleItemAvailable={handleToggleItemAvailable}
-            onAddMenuItem={handleAddMenuItem}
+            onSaveMenuItem={handleSaveMenuItem}
             onAddCustomer={handleAddCustomer}
             onAddReward={handleAddReward}
             onBonusPoints={handleBonusPoints}

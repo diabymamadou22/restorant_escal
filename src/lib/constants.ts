@@ -28,6 +28,16 @@ export const MENU_CATEGORIES: MenuCategory[] = [
   'Boissons',
 ];
 
+export const DISH_IMAGE_PRESETS: Array<{ label: string; url: string; category: MenuCategory }> = [
+  { label: 'Burger', url: '/src/assets/images/dish_burger_artisan_1798113838622.jpg', category: 'Burgers' },
+  { label: 'Pâtes truffes', url: '/src/assets/images/dish_pasta_truffle_1798113838201.jpg', category: 'Plats' },
+  { label: 'Pizza feu', url: '/src/assets/images/dish_woodfire_pizza_1798113839837.jpg', category: 'Pizzas' },
+  { label: 'Bowl saumon', url: '/src/assets/images/dish_salmon_bowl_1798113837086.jpg', category: 'Bowls' },
+  { label: 'Tiramisu', url: '/src/assets/images/dish_tiramisu_dessert_1798113839431.jpg', category: 'Desserts' },
+  { label: 'Mocktail', url: '/src/assets/images/dish_citrus_mocktail_1798114500150.jpg', category: 'Boissons' },
+  { label: 'Espresso', url: '/src/assets/images/dish_espresso_artisan_1798114500273.jpg', category: 'Boissons' },
+];
+
 export const ROLE_LABELS: Record<StaffRole, string> = {
   admin: 'Administrateur',
   manager: 'Gérant',

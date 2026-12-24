@@ -34,7 +34,7 @@
         "category": { "type": "string", "enum": ["Plats", "Burgers", "Pizzas", "Bowls", "Desserts", "Boissons"] },
         "price": { "type": "number" },
         "description": { "type": "string", "maxLength": 240 },
-        "imageUrl": { "type": "string", "maxLength": 200 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
         "stock": { "type": "number" },
         "lowStockThreshold": { "type": "number" },
         "unit": { "type": "string", "maxLength": 20 },
@@ -43,6 +43,17 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "category", "price", "stock", "lowStockThreshold", "available", "updatedAt"]
+    },
+    "MenuImage": {
+      "title": "MenuImage",
+      "description": "Compressed dish photo thumbnail stored separately from menuItems so stock updates remain compact.",
+      "type": "object",
+      "properties": {
+        "dataUrl": { "type": "string", "minLength": 20, "maxLength": 180000 },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/webp", "image/png"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dataUrl", "mimeType", "updatedAt"]
     },
     "DiningTable": {
       "title": "DiningTable",
@@ -207,6 +218,10 @@
     "/menuItems/{itemId}": {
       "schema": "MenuItem",
       "description": "Restaurant menu catalog and live stock counts."
+    },
+    "/menuImages/{imageId}": {
+      "schema": "MenuImage",
+      "description": "Compressed dish photos kept separate from menuItems documents."
     },
     "/diningTables/{tableId}": {
       "schema": "DiningTable",

@@ -1,6 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
 import { UtensilsCrossed } from 'lucide-react';
 import type { MenuCategory } from '../types';
+import { db } from '../lib/firebase';
+import {
+  extractDishImageId,
+  getCachedDishImage,
+  isDishImageRef,
+  setCachedDishImage,
+} from '../lib/imageUtils';
 
 interface DishImageProps {
   src?: string;
@@ -20,8 +28,61 @@ const FALLBACK_GRADIENTS: Record<string, string> = {
 
 export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plats', className = '' }) => {
   const [failed, setFailed] = useState(false);
+  const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() => {
+    if (!src) return undefined;
+    if (isDishImageRef(src)) {
+      return getCachedDishImage(extractDishImageId(src));
+    }
+    return src;
+  });
 
-  if (!src || failed) {
+  useEffect(() => {
+    setFailed(false);
+    if (!src) {
+      setResolvedSrc(undefined);
+      return;
+    }
+
+    if (!isDishImageRef(src)) {
+      setResolvedSrc(src);
+      return;
+    }
+
+    const imageId = extractDishImageId(src);
+    if (!imageId) {
+      setResolvedSrc(undefined);
+      setFailed(true);
+      return;
+    }
+
+    const cached = getCachedDishImage(imageId);
+    if (cached) {
+      setResolvedSrc(cached);
+      return;
+    }
+
+    let active = true;
+    getDoc(doc(db, 'menuImages', imageId))
+      .then((snap) => {
+        if (!active) return;
+        const dataUrl = snap.exists() ? (snap.data()?.dataUrl as string | undefined) : undefined;
+        if (dataUrl) {
+          setCachedDishImage(imageId, dataUrl);
+          setResolvedSrc(dataUrl);
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [src]);
+
+  if (!src || failed || !resolvedSrc) {
     const gradient = FALLBACK_GRADIENTS[category] || FALLBACK_GRADIENTS.Plats;
     return (
       <div
@@ -36,7 +97,7 @@ export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plat
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

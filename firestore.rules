@@ -86,12 +86,21 @@ service cloud.firestore {
         && data.category in ['Plats', 'Burgers', 'Pizzas', 'Bowls', 'Desserts', 'Boissons']
         && data.price is number && data.price >= 0 && data.price <= 10000
         && isOptionalString(data, 'description', 240)
-        && isOptionalString(data, 'imageUrl', 200)
+        && isOptionalString(data, 'imageUrl', 500)
         && data.stock is number && data.stock >= 0 && data.stock <= 100000
         && data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 10000
         && isOptionalString(data, 'unit', 20)
         && (!('prepMinutes' in data) || (data.prepMinutes is number && data.prepMinutes >= 0 && data.prepMinutes <= 240))
         && data.available is bool
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMenuImage(data) {
+      return data.keys().hasAll(['dataUrl', 'mimeType', 'updatedAt'])
+        && data.keys().hasOnly(['dataUrl', 'mimeType', 'updatedAt'])
+        && data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 180000
+        && data.dataUrl.matches('^data:image/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$')
+        && data.mimeType in ['image/jpeg', 'image/webp', 'image/png']
         && isValidTimestamp(data.updatedAt);
     }
 
@@ -240,6 +249,14 @@ service cloud.firestore {
       allow get: if isValidId(itemId);
       allow list: if resource.data.available in [true, false];
       allow create, update: if isValidId(itemId) && isValidMenuItem(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /menuImages/{imageId} {
+      allow get: if isValidId(imageId);
+      allow list: if resource.data.mimeType in ['image/jpeg', 'image/webp', 'image/png'];
+      allow create, update: if isValidId(imageId) && isValidMenuImage(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }

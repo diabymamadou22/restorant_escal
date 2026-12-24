@@ -273,6 +273,11 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                     <h3 className="font-display text-xl font-semibold text-[#1E293B] leading-snug">
                       {item.name}
                     </h3>
+                    {item.description && (
+                      <p className="text-xs text-[#64748B] line-clamp-2 pt-0.5 leading-relaxed">
+                        {item.description}
+                      </p>
+                    )}
                   </div>
                 </div>
 
