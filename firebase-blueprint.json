@@ -1,0 +1,248 @@
+{
+  "entities": {
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Operational profile and role assignment for restaurant staff.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "manager", "waiter", "kitchen"] },
+        "station": { "type": "string", "maxLength": 40 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "StaffPrivateInfo": {
+      "title": "StaffPrivateInfo",
+      "description": "Private contact details for a staff member (isolated PII).",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "updatedAt"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "Menu item with pricing, category, image, and real-time stock level.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["Plats", "Burgers", "Pizzas", "Bowls", "Desserts", "Boissons"] },
+        "price": { "type": "number" },
+        "description": { "type": "string", "maxLength": 240 },
+        "imageUrl": { "type": "string", "maxLength": 200 },
+        "stock": { "type": "number" },
+        "lowStockThreshold": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 20 },
+        "prepMinutes": { "type": "number" },
+        "available": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "category", "price", "stock", "lowStockThreshold", "available", "updatedAt"]
+    },
+    "DiningTable": {
+      "title": "DiningTable",
+      "description": "Restaurant table state for floorplan and waiter mobile POS.",
+      "type": "object",
+      "properties": {
+        "number": { "type": "number" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "zone": { "type": "string", "enum": ["Salle", "Terrasse", "Comptoir"] },
+        "seats": { "type": "number" },
+        "status": { "type": "string", "enum": ["free", "occupied", "bill"] },
+        "currentOrderId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["number", "name", "zone", "seats", "status", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order synced in real time across floor, kitchen, kiosk, and delivery.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "source": { "type": "string", "enum": ["table", "kiosk", "ubereats", "deliveroo", "justeat"] },
+        "tableId": { "type": "string", "maxLength": 128 },
+        "tableName": { "type": "string", "maxLength": 40 },
+        "deliveryPlace": { "type": "string", "maxLength": 140 },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["new", "preparing", "ready", "served", "paid", "cancelled"] },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["unpaid", "card", "contactless", "cash", "online"] },
+        "notes": { "type": "string", "maxLength": 240 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderNumber", "source", "status", "items", "subtotal", "taxAmount", "discount", "total", "paymentMethod", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Finalized immutable invoice / receipt linked to a paid order.",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "source": { "type": "string", "enum": ["table", "kiosk", "ubereats", "deliveroo", "justeat"] },
+        "tableName": { "type": "string", "maxLength": 40 },
+        "subtotal": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["card", "contactless", "cash", "online"] },
+        "issuedBy": { "type": "string", "maxLength": 128 },
+        "issuedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceNumber", "orderId", "source", "subtotal", "taxAmount", "discount", "total", "paymentMethod", "issuedBy", "issuedAt"]
+    },
+    "LoyaltyCustomer": {
+      "title": "LoyaltyCustomer",
+      "description": "Customer loyalty profile without raw PII.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "memberCode": { "type": "string", "pattern": "^TF-[0-9]{4,8}$", "maxLength": 16 },
+        "points": { "type": "number" },
+        "visits": { "type": "number" },
+        "tier": { "type": "string", "enum": ["Bronze", "Argent", "Or"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["displayName", "memberCode", "points", "visits", "tier", "createdAt", "updatedAt"]
+    },
+    "LoyaltyPrivateContact": {
+      "title": "LoyaltyPrivateContact",
+      "description": "Isolated PII contact info for loyalty members.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
+    },
+    "Reward": {
+      "title": "Reward",
+      "description": "Loyalty reward redeemable with points.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 160 },
+        "pointsCost": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "pointsCost", "discountAmount", "active", "updatedAt"]
+    },
+    "DeliveryChannel": {
+      "title": "DeliveryChannel",
+      "description": "Connected third-party food delivery integration status.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "enabled": { "type": "boolean" },
+        "autoAccept": { "type": "boolean" },
+        "commissionPercent": { "type": "number" },
+        "ordersCount": { "type": "number" },
+        "revenue": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "enabled", "autoAccept", "commissionPercent", "ordersCount", "revenue", "updatedAt"]
+    },
+    "InventoryLog": {
+      "title": "InventoryLog",
+      "description": "Audit log of stock changes.",
+      "type": "object",
+      "properties": {
+        "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "itemName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "delta": { "type": "number" },
+        "newStock": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 120 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["itemId", "itemName", "delta", "newStock", "reason", "updatedBy", "createdAt"]
+    },
+    "RestaurantSettings": {
+      "title": "RestaurantSettings",
+      "description": "Global restaurant configuration.",
+      "type": "object",
+      "properties": {
+        "restaurantName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 160 },
+        "taxRate": { "type": "number" },
+        "currency": { "type": "string", "enum": ["EUR", "USD", "CHF", "XOF"] },
+        "wifiName": { "type": "string", "maxLength": 60 },
+        "soundAlerts": { "type": "boolean" },
+        "pushAlerts": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantName", "taxRate", "currency", "soundAlerts", "pushAlerts", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": "StaffMember",
+      "description": "Admin role marker docs controlling privileged operations."
+    },
+    "/staff/{staffId}": {
+      "schema": "StaffMember",
+      "description": "Operational staff directory with roles."
+    },
+    "/staff/{staffId}/private/{docId}": {
+      "schema": "StaffPrivateInfo",
+      "description": "Isolated PII for staff members."
+    },
+    "/menuItems/{itemId}": {
+      "schema": "MenuItem",
+      "description": "Restaurant menu catalog and live stock counts."
+    },
+    "/diningTables/{tableId}": {
+      "schema": "DiningTable",
+      "description": "Floorplan table statuses synced in real time."
+    },
+    "/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Live orders for waiters, kitchen, kiosk, and delivery."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": "Invoice",
+      "description": "Finalized immutable receipts/invoices."
+    },
+    "/loyaltyCustomers/{customerId}": {
+      "schema": "LoyaltyCustomer",
+      "description": "Customer loyalty accounts."
+    },
+    "/loyaltyCustomers/{customerId}/private/{docId}": {
+      "schema": "LoyaltyPrivateContact",
+      "description": "Isolated contact PII for loyalty members."
+    },
+    "/rewards/{rewardId}": {
+      "schema": "Reward",
+      "description": "Loyalty reward definitions."
+    },
+    "/deliveryChannels/{channelId}": {
+      "schema": "DeliveryChannel",
+      "description": "Delivery platform integrations."
+    },
+    "/inventoryLogs/{logId}": {
+      "schema": "InventoryLog",
+      "description": "Stock movement history."
+    },
+    "/settings/{settingId}": {
+      "schema": "RestaurantSettings",
+      "description": "Global restaurant configuration."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Table & Feu",
+  "description": "Gestion de restaurant simple et synchronisée : tables, commandes serveur, cuisine en direct, borne tactile, stocks, facturation, fidélité et livraisons, avec mode hors-ligne complet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
