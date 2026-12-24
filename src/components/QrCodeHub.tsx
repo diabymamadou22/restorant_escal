@@ -109,10 +109,14 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   onDeleteTable,
 }) => {
   const [tiles, setTiles] = useState<QrTile[]>([]);
+  const [generalQr, setGeneralQr] = useState<{ url: string; dataUrl: string } | null>(null);
   const [zoneFilter, setZoneFilter] = useState<'Toutes' | TableZone>('Toutes');
   const [qrBaseUrl, setQrBaseUrl] = useState<string>(() => getDefaultPublicBaseUrl());
   const [qrBaseDraft, setQrBaseDraft] = useState<string>(() => getDefaultPublicBaseUrl());
-  const [showUrlEditor, setShowUrlEditor] = useState(false);
+  const [showUrlEditor, setShowUrlEditor] = useState(() =>
+    isAiStudioPreviewUrl(getDefaultPublicBaseUrl())
+  );
+  const [urlSavedNotice, setUrlSavedNotice] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [printOnlyId, setPrintOnlyId] = useState<string | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
@@ -136,6 +140,19 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
     const base = isValidHttpOrigin(normalized) ? normalized : getDefaultPublicBaseUrl();
 
     const generateAll = async () => {
+      const generalUrl = `${base}/?menu=1`;
+      try {
+        const generalDataUrl = await QRCode.toDataURL(generalUrl, {
+          width: 480,
+          margin: 4,
+          errorCorrectionLevel: 'M',
+          color: { dark: '#000000', light: '#FFFFFF' },
+        });
+        if (active) setGeneralQr({ url: generalUrl, dataUrl: generalDataUrl });
+      } catch {
+        // skip
+      }
+
       const sorted = [...tables].sort((a, b) => a.number - b.number);
       const results: QrTile[] = [];
       for (const t of sorted) {
@@ -363,40 +380,23 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#DC2626]" />
               <div className="space-y-1">
                 <p className="font-bold">
-                  Pourquoi l’écran est vide / 403 / 404 quand vous scannez ?
+                  Collez votre lien Vercel pour activer le scan sur téléphone
                 </p>
                 <p className="leading-relaxed">
-                  Ce lien provisoire (<strong className="font-mono">ais-dev / ais-pre</strong>) n’est pas accessible depuis le téléphone des clients tant que l’application n’est pas <strong>publiée</strong>.
-                </p>
-                <p className="leading-relaxed">
-                  Cliquez sur <strong>Publier</strong> (bouton ci-dessous dans le chat ou en haut à droite), puis collez ici votre <strong>vraie adresse publiée</strong>. Les codes QR se mettront à jour automatiquement et marcheront pour toujours !
+                  Le lien actuel (<strong className="font-mono">ais-dev / ais-pre</strong>) est un aperçu privé. Collez ci-dessous l’adresse de votre déploiement <strong>Vercel</strong> (ou ouvrez l’application directement sur Vercel) : tous les QR codes s’y mettront à jour aussitôt.
                 </p>
               </div>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap pt-1">
-              <button
-                type="button"
-                onClick={() => setShowUrlEditor(true)}
-                className="px-3.5 py-1.5 rounded-full bg-[#DC2626] text-white text-[11px] font-semibold hover:bg-[#B91C1C]"
-              >
-                Coller l’adresse publiée
-              </button>
-              <a
-                href={`${qrBaseUrl}/?menu=1`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-1.5 rounded-full border border-[#FCA5A5] bg-white text-[#991B1B] text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-[#FEF2F2]"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>Tester ce lien</span>
-              </a>
             </div>
           </div>
         )}
 
         {!isAiStudioPreviewUrl(qrBaseUrl) && (
           <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2">
-            <span>Lien public actif — prêt pour les téléphones clients.</span>
+            <span>
+              {urlSavedNotice
+                ? 'Lien public enregistré — tous les QR codes sont prêts pour téléphone !'
+                : 'Lien public actif — prêt pour les téléphones clients.'}
+            </span>
             <a
               href={`${qrBaseUrl}/?menu=1`}
               target="_blank"
@@ -410,28 +410,63 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
         )}
 
         {showUrlEditor && (
-          <div className="pt-1 space-y-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveBaseUrl(qrBaseDraft);
+              const cleaned = normalizeBaseUrl(qrBaseDraft);
+              if (cleaned && isValidHttpOrigin(cleaned)) {
+                setQrBaseDraft(isPrivateDevUrl(cleaned) ? toPublicOrigin(cleaned) : cleaned);
+                setUrlSavedNotice(true);
+                window.setTimeout(() => setUrlSavedNotice(false), 4000);
+              }
+            }}
+            className="pt-1 space-y-2"
+          >
             <div className="flex flex-col sm:flex-row gap-2">
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 value={qrBaseDraft}
-                onChange={(e) => saveBaseUrl(e.target.value)}
-                onBlur={() => setQrBaseDraft(qrBaseUrl)}
-                placeholder="https://votre-application-publiee.app"
+                onChange={(e) => setQrBaseDraft(e.target.value)}
+                onBlur={() => {
+                  const trimmed = qrBaseDraft.trim();
+                  if (!trimmed) {
+                    setQrBaseDraft(qrBaseUrl);
+                    return;
+                  }
+                  const cleaned = normalizeBaseUrl(trimmed);
+                  if (cleaned && isValidHttpOrigin(cleaned)) {
+                    saveBaseUrl(trimmed);
+                    setQrBaseDraft(isPrivateDevUrl(cleaned) ? toPublicOrigin(cleaned) : cleaned);
+                  }
+                }}
+                placeholder="https://votre-app.vercel.app"
                 className="flex-1 min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] text-xs font-mono text-[#1E293B]"
               />
               <button
+                type="submit"
+                className="min-h-[38px] px-4 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] shrink-0"
+              >
+                Appliquer
+              </button>
+              <button
                 type="button"
-                onClick={() => saveBaseUrl(window.location.origin)}
+                onClick={() => {
+                  const cur = normalizeBaseUrl(window.location.origin);
+                  const target = isPrivateDevUrl(cur) ? toPublicOrigin(cur) : cur;
+                  saveBaseUrl(target);
+                  setQrBaseDraft(target);
+                }}
                 className="min-h-[38px] px-3.5 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] text-xs font-semibold text-[#475569] hover:border-[#059669] shrink-0"
               >
                 Adresse actuelle
               </button>
             </div>
             <p className="text-[11px] text-[#64748B]">
-              Collez l’adresse publique obtenue après publication (ex. <span className="font-mono">https://mon-resto.vercel.app</span>). Seul le domaine est conservé et tous vos QR codes se régénèrent aussitôt.
+              Collez votre adresse Vercel (ex. <span className="font-mono">https://mon-resto.vercel.app</span>). Seul le domaine est conservé et tous vos QR codes ouvrent directement la carte des plats.
             </p>
-          </div>
+          </form>
         )}
       </div>
 
@@ -483,26 +518,72 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
 
       {/* Grid of places with QR code */}
       {visibleTiles.length === 0 ? (
-        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-10 text-center space-y-3">
-          <QrCode className="w-10 h-10 text-[#059669] mx-auto opacity-75" />
-          <p className="font-display text-xl font-semibold text-[#1E293B]">
-            {tables.length === 0
-              ? 'Aucune place enregistrée'
-              : 'Aucune place dans cette zone'}
-          </p>
-          <p className="text-xs text-[#64748B] max-w-sm mx-auto">
-            Créez une place (ex. Table 1, Terrasse A, Salon VIP) pour obtenir immédiatement son code QR à imprimer et poser sur la table.
-          </p>
-          {tables.length === 0 && (
-            <button
-              type="button"
-              onClick={openAdd}
-              className="mt-2 min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-[#047857]"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Ajouter ma première place</span>
-            </button>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-stretch">
+          {generalQr && (
+            <div className="print-area qr-grid bg-white border-2 border-[#059669]/30 rounded-3xl p-6 flex flex-col items-center text-center justify-between gap-4 shadow-sm">
+              <div>
+                <p className="text-xs font-semibold tracking-wider uppercase text-[#059669]">
+                  {restaurantName}
+                </p>
+                <h3 className="font-display text-2xl font-semibold text-[#1E293B] mt-1">
+                  Menu des plats (QR direct)
+                </h3>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Ouvre directement la carte pour commander
+                </p>
+              </div>
+              <div className="p-3 bg-[#F4F7F5] rounded-2xl border border-[#E2E8F0]">
+                <img
+                  src={generalQr.dataUrl}
+                  alt="QR Menu des plats"
+                  className="w-44 h-44 object-contain rounded-lg"
+                />
+              </div>
+              <p className="text-xs font-semibold text-[#065F46]">
+                Scannez pour voir les plats et commander
+              </p>
+              <div className="no-print flex items-center gap-2 w-full">
+                <button
+                  type="button"
+                  onClick={() => printOne('__menu__')}
+                  className="flex-1 min-h-[38px] px-3 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[#047857]"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimer</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenGuestMenu(undefined)}
+                  className="min-h-[38px] px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] hover:border-[#059669] hover:text-[#065F46] flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Voir le menu</span>
+                </button>
+              </div>
+            </div>
           )}
+
+          <div className="bg-white border border-[#E2E8F0] rounded-3xl p-10 text-center flex flex-col items-center justify-center space-y-3">
+            <QrCode className="w-10 h-10 text-[#059669] mx-auto opacity-75" />
+            <p className="font-display text-xl font-semibold text-[#1E293B]">
+              {tables.length === 0
+                ? 'Aucune place enregistrée'
+                : 'Aucune place dans cette zone'}
+            </p>
+            <p className="text-xs text-[#64748B] max-w-sm mx-auto">
+              Créez une place (ex. Table 1, Terrasse A) pour obtenir son propre QR code identifiant automatiquement la table.
+            </p>
+            {tables.length === 0 && (
+              <button
+                type="button"
+                onClick={openAdd}
+                className="mt-2 min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-[#047857]"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Ajouter ma première place</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div
@@ -550,6 +631,15 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
                 <p className="text-xs font-semibold text-[#065F46]">
                   Scannez pour voir le menu et commander
                 </p>
+                <a
+                  href={tile.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="no-print text-[10px] font-mono text-[#64748B] hover:text-[#059669] truncate max-w-full underline decoration-[#CBD5E1]"
+                  title={tile.url}
+                >
+                  {tile.url.replace(/^https?:\/\//i, '')}
+                </a>
 
                 {/* Non-printable management controls */}
                 <div className="no-print w-full space-y-2 pt-2 border-t border-[#F1F5F9]">

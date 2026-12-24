@@ -37,6 +37,8 @@ interface GuestMenuViewProps {
   onSubmitOrder: (payload: {
     mode: 'dinein' | 'delivery';
     table?: DiningTable;
+    fallbackTableId?: string | null;
+    fallbackTableName?: string | null;
     deliveryPlace: string;
     customerName: string;
     items: OrderItem[];
@@ -68,8 +70,10 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [sentNotice, setSentNotice] = useState<string | null>(null);
+  const [orderError, setOrderError] = useState<string | null>(null);
   const [callingWaiter, setCallingWaiter] = useState(false);
   const [waiterCooldown, setWaiterCooldown] = useState(0);
+  const currency = settings.currency || 'XOF';
 
   // Clear any legacy saved tracking screen from previous versions
   useEffect(() => {
@@ -166,11 +170,14 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
     if (cart.length === 0 || submitting) return;
 
     setSubmitting(true);
+    setOrderError(null);
     try {
       const orderTotal = total;
       const res = await onSubmitOrder({
         mode: 'dinein',
         table: selectedTable,
+        fallbackTableId: selectedTableId || presetTableId,
+        fallbackTableName: selectedTable?.name || presetTableName,
         deliveryPlace: '',
         customerName: customerName.trim(),
         items: cart.map((it) => ({ ...it })),
@@ -183,9 +190,17 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
         setShowCart(false);
         setNotes('');
         setSentNotice(
-          `Commande ${res.orderNumber} envoyée (${formatMoney(orderTotal, 'XOF')})`
+          `Commande ${res.orderNumber} envoyée (${formatMoney(orderTotal, currency)})`
         );
+      } else {
+        setOrderError("La commande n'a pas pu être envoyée. Réessayez.");
       }
+    } catch (err) {
+      setOrderError(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'envoyer la commande. Vérifiez votre connexion."
+      );
     } finally {
       setSubmitting(false);
     }
@@ -307,7 +322,9 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
       ) : filteredItems.length === 0 ? (
         <div className="bg-white border border-[#E2E8F0] rounded-3xl p-12 text-center text-sm text-[#64748B]">
           {availableItems.length === 0
-            ? 'Le menu sera bientôt disponible.'
+            ? menuItems.some((m) => m.available)
+              ? 'Les plats sont momentanément épuisés.'
+              : 'Le menu sera bientôt disponible.'
             : 'Aucun plat ne correspond à votre recherche.'}
         </div>
       ) : (
@@ -352,7 +369,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
 
                   <div className="pt-2 sm:pt-0 flex items-center justify-between gap-2">
                     <span className="font-mono text-base sm:text-lg font-bold text-[#065F46] tabular-nums whitespace-nowrap">
-                      {formatMoney(item.price, 'XOF')}
+                      {formatMoney(item.price, currency)}
                     </span>
 
                     {inCart ? (
@@ -397,20 +414,23 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
 
       {/* Floating Cart Button */}
       {cartCount > 0 && (
-        <div className="no-print fixed bottom-20 lg:bottom-6 left-4 right-4 z-40 flex justify-center pointer-events-none">
+        <div className="no-print fixed bottom-4 sm:bottom-6 pb-safe left-4 right-4 z-40 flex justify-center pointer-events-none">
           <button
             type="button"
-            onClick={() => setShowCart(true)}
+            onClick={() => {
+              setOrderError(null);
+              setShowCart(true);
+            }}
             className="pointer-events-auto w-full max-w-md min-h-[58px] px-6 rounded-full bg-[#059669] text-white shadow-[0_14px_30px_-8px_rgba(5,150,105,0.5)] flex items-center justify-between gap-4 hover:bg-[#047857] transition-all"
           >
             <span className="flex items-center gap-3 text-sm font-semibold">
               <span className="w-7 h-7 rounded-full bg-white text-[#059669] flex items-center justify-center font-mono text-xs font-bold tabular-nums">
                 {cartCount}
               </span>
-              <span>Voir ma commande</span>
+              <span>Commander</span>
             </span>
             <span className="font-mono text-base font-bold tabular-nums">
-              {formatMoney(total, 'XOF')}
+              {formatMoney(total, currency)}
             </span>
           </button>
         </div>
@@ -443,7 +463,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-[#1E293B] truncate">{item.name}</div>
                       <div className="font-mono text-xs text-[#059669] tabular-nums">
-                        {formatMoney(item.price * item.quantity, 'XOF')}
+                        {formatMoney(item.price * item.quantity, currency)}
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -520,10 +540,15 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
             </div>
 
             <div className="p-6 bg-[#F8FAFC] border-t border-[#E2E8F0] space-y-3">
+              {orderError && (
+                <div className="text-xs font-medium text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-3 py-2.5 rounded-xl">
+                  {orderError}
+                </div>
+              )}
               <div className="flex items-center justify-between text-base font-bold text-[#1E293B]">
                 <span>Total</span>
                 <span className="font-mono text-xl text-[#065F46] tabular-nums">
-                  {formatMoney(total, 'XOF')}
+                  {formatMoney(total, currency)}
                 </span>
               </div>
               <button
@@ -532,7 +557,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                 className="w-full min-h-[52px] rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <ShoppingBag className="w-4 h-4" />
-                <span>{submitting ? 'Envoi...' : 'Commander'}</span>
+                <span>{submitting ? 'Envoi...' : 'Confirmer la commande'}</span>
               </button>
             </div>
           </form>

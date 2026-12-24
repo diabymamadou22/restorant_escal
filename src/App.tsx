@@ -495,6 +495,8 @@ function RestaurantApp() {
   const handleGuestOrderSubmit = async (payload: {
     mode: 'dinein' | 'delivery';
     table?: DiningTable;
+    fallbackTableId?: string | null;
+    fallbackTableName?: string | null;
     deliveryPlace: string;
     customerName: string;
     items: OrderItem[];
@@ -507,12 +509,15 @@ function RestaurantApp() {
     const taxRate = settings.taxRate / 100;
     const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
     const total = Number(Math.max(0, subtotal).toFixed(2));
-    const source: OrderSource = payload.table ? 'table' : 'kiosk';
+    const resolvedTableId = payload.table?.id || payload.fallbackTableId || undefined;
+    const resolvedTableName = payload.table?.name || payload.fallbackTableName || undefined;
+    const source: OrderSource = resolvedTableId || resolvedTableName ? 'table' : 'kiosk';
 
     const newOrderDoc = {
       orderNumber,
       source,
-      ...(payload.table ? { tableId: payload.table.id, tableName: payload.table.name } : {}),
+      ...(resolvedTableId ? { tableId: resolvedTableId.slice(0, 128) } : {}),
+      ...(resolvedTableName ? { tableName: resolvedTableName.slice(0, 40) } : {}),
       ...(payload.customerName ? { customerName: payload.customerName.slice(0, 80) } : {}),
       status: 'new' as OrderStatus,
       items: payload.items.slice(0, 30),
@@ -554,7 +559,10 @@ function RestaurantApp() {
       await batch.commit();
       return { orderId, orderNumber };
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
+      console.error('Guest order submit failed:', error);
+      throw new Error(
+        "Impossible d'envoyer la commande pour le moment. Réessayez dans un instant."
+      );
     }
   };
 
