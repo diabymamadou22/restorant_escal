@@ -19,13 +19,12 @@ import type {
   RestaurantSettings,
 } from '../types';
 import { formatMoney } from '../lib/constants';
-import { getDishDisplayCategory, type CategoryItem } from '../lib/categories';
+import type { CategoryItem } from '../lib/categories';
 import { DishImage } from './DishImage';
 
 interface CounterSaleModalProps {
   menuItems: MenuItem[];
   categories: CategoryItem[];
-  dishCategoryLabels: Record<string, string>;
   settings: RestaurantSettings;
   onCompleteSale: (payload: {
     items: OrderItem[];
@@ -40,7 +39,6 @@ interface CounterSaleModalProps {
 export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
   menuItems,
   categories,
-  dishCategoryLabels,
   settings,
   onCompleteSale,
   onClose,
@@ -62,33 +60,33 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
 
   const categoryLabels = useMemo(() => {
     const used = new Set<string>();
-    availableDishes.forEach((d) =>
-      used.add(getDishDisplayCategory(d, dishCategoryLabels))
-    );
+    availableDishes.forEach((d) => used.add(d.category));
     const ordered = categories.map((c) => c.label).filter((l) => used.has(l));
     used.forEach((l) => {
       if (!ordered.includes(l)) ordered.push(l);
     });
     return ['Toutes', ...ordered];
-  }, [availableDishes, categories, dishCategoryLabels]);
+  }, [availableDishes, categories]);
 
   const filteredDishes = useMemo(() => {
     const q = search.trim().toLowerCase();
     return availableDishes.filter((d) => {
-      const cat = getDishDisplayCategory(d, dishCategoryLabels);
-      if (selectedCat !== 'Toutes' && cat !== selectedCat) return false;
-      if (q && !d.name.toLowerCase().includes(q) && !cat.toLowerCase().includes(q)) {
+      if (selectedCat !== 'Toutes' && d.category !== selectedCat) return false;
+      if (q && !d.name.toLowerCase().includes(q) && !d.category.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [availableDishes, selectedCat, search, dishCategoryLabels]);
+  }, [availableDishes, selectedCat, search]);
 
   const cartItems = useMemo(() => {
     const list: Array<{ dish: MenuItem; qty: number }> = [];
     cart.forEach((qty, id) => {
       const dish = availableDishes.find((d) => d.id === id);
-      if (dish && qty > 0) list.push({ dish, qty });
+      if (dish && qty > 0) {
+        const clamped = Math.min(qty, dish.stock);
+        if (clamped > 0) list.push({ dish, qty: clamped });
+      }
     });
     return list;
   }, [cart, availableDishes]);
@@ -132,11 +130,7 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
         onReceiptReady(res.invoice, res.order);
       }
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de valider cette vente au comptoir.'
-      );
+      setError(err instanceof Error ? err.message : 'Erreur de vente.');
     } finally {
       setBusyMethod(null);
     }
@@ -144,64 +138,54 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/40 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/35 backdrop-blur-xs p-0 sm:p-3"
       role="dialog"
       aria-modal="true"
-      aria-label="Vente directe au comptoir"
+      aria-label="Vente comptoir"
     >
-      <div className="w-full max-w-5xl bg-[#F4F7F5] rounded-t-3xl sm:rounded-3xl overflow-hidden max-h-[94vh] flex flex-col shadow-2xl border border-[#E2E8F0]">
-        {/* Header */}
-        <div className="px-5 py-4 bg-white border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-full bg-[#FEF3C7] text-[#B45309] flex items-center justify-center">
-              <Store className="w-4 h-4" />
+      <div className="w-full max-w-5xl bg-[#F4F7F5] rounded-t-2xl sm:rounded-2xl overflow-hidden max-h-[94vh] flex flex-col shadow-2xl border border-[#E2E8F0]">
+        <div className="px-3 py-2 bg-white border-b border-[#E2E8F0] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-full bg-[#FEF3C7] text-[#B45309] flex items-center justify-center">
+              <Store className="w-3.5 h-3.5" />
             </div>
-            <div>
-              <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#1E293B]">
-                Vente directe · Comptoir
-              </h2>
-              <p className="text-xs text-[#64748B]">
-                Choisissez les plats et encaissez immédiatement pour remettre le reçu.
-              </p>
-            </div>
+            <h2 className="font-display text-base sm:text-lg font-semibold text-[#1E293B]">
+              Vente comptoir
+            </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="w-9 h-9 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center hover:bg-[#E2E8F0]"
+            className="w-7 h-7 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
             aria-label="Fermer"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Body: Menu picker + Cart checkout */}
         <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-          {/* Left: Dish selector */}
-          <div className="lg:col-span-7 flex flex-col overflow-hidden p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row gap-2 shrink-0">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Rechercher un plat…"
-                  className="w-full h-10 pl-10 pr-4 rounded-full border border-[#CBD5E1] bg-white text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
-                />
-              </div>
+          <div className="lg:col-span-7 flex flex-col overflow-hidden p-2.5 space-y-2">
+            <div className="relative shrink-0">
+              <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Rechercher…"
+                className="w-full h-8 pl-8 pr-3 rounded-full border border-[#CBD5E1] bg-white text-xs text-[#1E293B]"
+              />
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
               {categoryLabels.map((cat) => (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCat(cat)}
-                  className={`min-h-[34px] px-3.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 ${
                     selectedCat === cat
                       ? 'bg-[#065F46] text-white'
-                      : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
+                      : 'bg-white border border-[#E2E8F0] text-[#475569]'
                   }`}
                 >
                   {cat}
@@ -209,13 +193,13 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
               ))}
             </div>
 
-            <div className="flex-1 overflow-y-auto pr-1">
+            <div className="flex-1 overflow-y-auto">
               {filteredDishes.length === 0 ? (
-                <div className="bg-white border border-[#E2E8F0] rounded-2xl p-8 text-center text-xs text-[#64748B]">
-                  Aucun plat disponible.
+                <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 text-center text-xs text-[#64748B]">
+                  Aucun plat disponible
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1.5">
                   {filteredDishes.map((dish) => {
                     const qty = cart.get(dish.id) || 0;
                     return (
@@ -223,13 +207,11 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
                         key={dish.id}
                         type="button"
                         onClick={() => updateQty(dish, 1)}
-                        className={`text-left bg-white rounded-2xl border overflow-hidden transition-all active:scale-[0.98] ${
-                          qty > 0
-                            ? 'border-[#059669] ring-2 ring-[#059669]/20'
-                            : 'border-[#E2E8F0] hover:border-[#059669]/60'
+                        className={`text-left bg-white rounded-xl border overflow-hidden active:scale-[0.98] ${
+                          qty > 0 ? 'border-[#059669] ring-1 ring-[#059669]/25' : 'border-[#E2E8F0]'
                         }`}
                       >
-                        <div className="aspect-[4/3] bg-[#F1F5F9] relative overflow-hidden">
+                        <div className="aspect-[16/10] bg-[#F1F5F9] relative overflow-hidden">
                           <DishImage
                             src={dish.imageUrl}
                             alt={dish.name}
@@ -237,16 +219,14 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
                             className="w-full h-full object-cover"
                           />
                           {qty > 0 && (
-                            <span className="absolute top-2 right-2 min-w-[26px] h-[26px] px-1.5 rounded-full bg-[#059669] text-white text-xs font-mono font-bold flex items-center justify-center shadow-sm">
+                            <span className="absolute top-1 right-1 min-w-[20px] h-5 px-1 rounded-full bg-[#059669] text-white text-[10px] font-mono font-bold flex items-center justify-center">
                               {qty}
                             </span>
                           )}
                         </div>
-                        <div className="p-2.5">
-                          <p className="text-xs font-semibold text-[#1E293B] truncate">
-                            {dish.name}
-                          </p>
-                          <p className="font-mono text-xs font-bold text-[#065F46] tabular-nums mt-0.5">
+                        <div className="p-1.5">
+                          <p className="text-[11px] font-semibold text-[#1E293B] truncate">{dish.name}</p>
+                          <p className="font-mono text-[11px] font-bold text-[#065F46] tabular-nums">
                             {formatMoney(dish.price, currency)}
                           </p>
                         </div>
@@ -258,13 +238,12 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
             </div>
           </div>
 
-          {/* Right: Current sale & direct payment */}
-          <div className="lg:col-span-5 bg-white border-t lg:border-t-0 lg:border-l border-[#E2E8F0] p-4 flex flex-col justify-between gap-4 overflow-y-auto">
-            <div className="space-y-3">
+          <div className="lg:col-span-5 bg-white border-t lg:border-t-0 lg:border-l border-[#E2E8F0] p-2.5 flex flex-col justify-between gap-2 overflow-y-auto">
+            <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[#475569] flex items-center gap-1.5">
-                  <ShoppingBag className="w-4 h-4 text-[#059669]" />
-                  Commande comptoir ({cartItems.reduce((s, e) => s + e.qty, 0)})
+                <span className="text-xs font-semibold text-[#475569] flex items-center gap-1">
+                  <ShoppingBag className="w-3.5 h-3.5 text-[#059669]" />
+                  Panier ({cartItems.reduce((s, e) => s + e.qty, 0)})
                 </span>
                 {cartItems.length > 0 && (
                   <button
@@ -278,47 +257,34 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
               </div>
 
               {cartItems.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B]">
-                  Touchez un plat à gauche pour l’ajouter à la vente.
+                <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-4 text-center text-[11px] text-[#64748B]">
+                  Sélectionnez des plats
                 </div>
               ) : (
-                <ul className="divide-y divide-[#F1F5F9] max-h-48 overflow-y-auto">
+                <ul className="divide-y divide-[#F1F5F9] max-h-44 overflow-y-auto">
                   {cartItems.map(({ dish, qty }) => (
-                    <li
-                      key={dish.id}
-                      className="py-2 flex items-center justify-between gap-2"
-                    >
+                    <li key={dish.id} className="py-1 flex items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-[#1E293B] truncate">
-                          {dish.name}
-                        </p>
-                        <p className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                        <p className="text-xs font-semibold text-[#1E293B] truncate">{dish.name}</p>
+                        <p className="font-mono text-[10px] text-[#64748B] tabular-nums">
                           {formatMoney(dish.price * qty, currency)}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => updateQty(dish, -1)}
-                          className="w-7 h-7 rounded-lg border border-[#E2E8F0] flex items-center justify-center text-[#475569] hover:border-[#059669]"
-                          aria-label="Retirer 1"
+                          className="w-6 h-6 rounded border border-[#E2E8F0] flex items-center justify-center text-[#475569]"
                         >
-                          {qty === 1 ? (
-                            <Trash2 className="w-3.5 h-3.5 text-[#DC2626]" />
-                          ) : (
-                            <Minus className="w-3.5 h-3.5" />
-                          )}
+                          {qty === 1 ? <Trash2 className="w-3 h-3 text-[#DC2626]" /> : <Minus className="w-3 h-3" />}
                         </button>
-                        <span className="w-6 text-center font-mono text-xs font-bold tabular-nums">
-                          {qty}
-                        </span>
+                        <span className="w-5 text-center font-mono text-xs font-bold tabular-nums">{qty}</span>
                         <button
                           type="button"
                           onClick={() => updateQty(dish, 1)}
-                          className="w-7 h-7 rounded-lg border border-[#E2E8F0] flex items-center justify-center text-[#475569] hover:border-[#059669]"
-                          aria-label="Ajouter 1"
+                          className="w-6 h-6 rounded border border-[#E2E8F0] flex items-center justify-center text-[#475569]"
                         >
-                          <Plus className="w-3.5 h-3.5" />
+                          <Plus className="w-3 h-3" />
                         </button>
                       </div>
                     </li>
@@ -326,38 +292,36 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
                 </ul>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-1.5">
                 <input
                   type="text"
                   maxLength={80}
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="Nom client (optionnel)"
-                  className="h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs focus:outline-none focus:border-[#059669]"
+                  placeholder="Client (opt.)"
+                  className="h-8 px-2.5 rounded-lg border border-[#CBD5E1] text-xs"
                 />
                 <input
                   type="text"
                   maxLength={120}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Note (optionnel)"
-                  className="h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs focus:outline-none focus:border-[#059669]"
+                  placeholder="Note (opt.)"
+                  className="h-8 px-2.5 rounded-lg border border-[#CBD5E1] text-xs"
                 />
               </div>
             </div>
 
-            <div className="space-y-3 pt-3 border-t border-[#E2E8F0]">
+            <div className="space-y-2 pt-2 border-t border-[#E2E8F0]">
               <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-[#475569]">
-                  Total à encaisser
-                </span>
-                <span className="font-mono text-2xl font-bold text-[#065F46] tabular-nums">
+                <span className="text-xs font-semibold text-[#475569]">Total</span>
+                <span className="font-mono text-lg font-bold text-[#065F46] tabular-nums">
                   {formatMoney(total, currency)}
                 </span>
               </div>
 
               {error && (
-                <p className="text-xs bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] px-3 py-2 rounded-xl">
+                <p className="text-[11px] bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] px-2.5 py-1.5 rounded-lg">
                   {error}
                 </p>
               )}
@@ -366,14 +330,14 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
                 type="button"
                 disabled={cartItems.length === 0 || busyMethod !== null}
                 onClick={() => void handlePayNow('cash')}
-                className="w-full min-h-[48px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] disabled:opacity-45 flex items-center justify-center gap-2 transition-colors shadow-sm"
+                className="w-full h-10 px-3 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-45 flex items-center justify-center gap-1.5"
               >
                 {busyMethod === 'cash' ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CheckCircle2 className="w-3.5 h-3.5" />
                 )}
-                <span>Encaisser en espèces &amp; Reçu</span>
+                <span>Encaisser (Espèces)</span>
               </button>
             </div>
           </div>

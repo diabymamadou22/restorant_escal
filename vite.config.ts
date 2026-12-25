@@ -12,14 +12,14 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['favicon.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
           name: 'Table & Feu — Restaurant',
           short_name: 'Table&Feu',
           description: 'Gestion de restaurant synchronisée en temps réel et hors-ligne : tables, cuisine, borne client, stocks et facturation.',
-          theme_color: '#1C1917',
-          background_color: '#FAF8F5',
+          theme_color: '#059669',
+          background_color: '#F4F7F5',
           display: 'standalone',
           start_url: '/',
           scope: '/',

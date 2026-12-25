@@ -1,10 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Copy, MessageCircle, Printer, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Download, Printer } from 'lucide-react';
 import type { CurrencyCode, Invoice, Order, RestaurantSettings } from '../types';
 import { formatMoney, ORDER_SOURCE_LABELS, PAYMENT_LABELS } from '../lib/constants';
 import { timestampToDate } from '../lib/firebase';
+import {
+  buildReceiptHtml,
+  downloadReceiptPng,
+  printHtmlDocument,
+  type ReceiptFormat,
+} from '../lib/print';
 
-export type ReceiptFormat = 'standard' | '80mm' | '58mm';
+export type { ReceiptFormat };
 
 interface ReceiptModalProps {
   invoice: Invoice;
@@ -13,165 +19,92 @@ interface ReceiptModalProps {
   onClose: () => void;
 }
 
-const FORMAT_LABELS: Record<ReceiptFormat, string> = {
-  standard: 'Standard',
-  '80mm': 'Ticket 80mm',
-  '58mm': 'Ticket 58mm',
-};
-
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ invoice, order, settings, onClose }) => {
-  const [format, setFormat] = useState<ReceiptFormat>('80mm');
-  const [copied, setCopied] = useState(false);
-
+  const [printNotice, setPrintNotice] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const currency: CurrencyCode = settings.currency || 'XOF';
   const issuedDate = timestampToDate(invoice.issuedAt);
   const dateStr = issuedDate.toLocaleDateString('fr-FR');
   const timeStr = issuedDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
   const originLabel = `${ORDER_SOURCE_LABELS[invoice.source]}${invoice.tableName ? ` · ${invoice.tableName}` : ''}`;
 
-  const receiptText = useMemo(() => {
-    const lines: string[] = [
-      `*${settings.restaurantName}*`,
-      ...(settings.address ? [settings.address] : []),
-      '--------------------',
-      `Reçu : ${invoice.invoiceNumber}`,
-      `Date : ${dateStr} à ${timeStr}`,
-      `Origine : ${originLabel}`,
-      ...(order?.customerName ? [`Client : ${order.customerName}`] : []),
-      '--------------------',
-    ];
+  useEffect(() => {
+    mountedRef.current = true;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [onClose]);
 
-    if (order && order.items.length > 0) {
-      order.items.forEach((item) => {
-        lines.push(`${item.quantity}x ${item.name} — ${formatMoney(item.price * item.quantity, currency)}`);
-      });
-      lines.push('--------------------');
-    }
-
-    if (settings.taxRate > 0 && invoice.taxAmount > 0) {
-      lines.push(`TVA (${settings.taxRate}%) : ${formatMoney(invoice.taxAmount, currency)}`);
-    }
-    if (invoice.discount > 0) {
-      lines.push(`Remise : -${formatMoney(invoice.discount, currency)}`);
-    }
-    lines.push(`*TOTAL : ${formatMoney(invoice.total, currency)}*`);
-    lines.push(`Paiement : ${PAYMENT_LABELS[invoice.paymentMethod]}`);
-    if (settings.wifiName) {
-      lines.push('--------------------');
-      lines.push(`Wi-Fi : ${settings.wifiName}`);
-    }
-    lines.push('Merci pour votre visite !');
-    return lines.join('\n');
-  }, [settings, invoice, order, currency, dateStr, timeStr, originLabel]);
-
-  const whatsappHref = useMemo(
-    () => `https://wa.me/?text=${encodeURIComponent(receiptText)}`,
-    [receiptText]
-  );
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(receiptText.replace(/\*/g, ''));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // ignore clipboard errors
-    }
+  const handlePrint = () => {
+    setPrintNotice(null);
+    const html = buildReceiptHtml({
+      invoice,
+      order,
+      settings,
+      dateStr,
+      timeStr,
+      originLabel,
+      currency,
+    });
+    printHtmlDocument(`Reçu ${invoice.invoiceNumber}`, html, '80mm', {
+      onBlocked: (reason) => {
+        if (!mountedRef.current) return;
+        setPrintNotice(
+          reason === 'sandbox'
+            ? "Impression bloquée dans cet aperçu intégré. Ouvrez le site dans votre navigateur (Vercel) pour imprimer directement, ou utilisez « Télécharger »."
+            : "Impression directe bloquée par ce navigateur. Ouvrez dans Chrome / Safari ou utilisez « Télécharger »."
+        );
+      },
+    });
   };
 
-  const isThermal = format === '58mm' || format === '80mm';
-  const printClass =
-    format === '58mm'
-      ? 'thermal-58'
-      : format === '80mm'
-      ? 'thermal-80'
-      : 'standard-sheet';
+  const handleDownload = () => {
+    setPrintNotice(null);
+    downloadReceiptPng({
+      invoice,
+      order,
+      settings,
+      dateStr,
+      timeStr,
+      originLabel,
+      currency,
+    });
+  };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 backdrop-blur-xs p-4 overflow-y-auto">
-      <div className="w-full max-w-md bg-white border border-[#E2E8F0] shadow-2xl rounded-3xl overflow-hidden my-auto">
-        <div className="no-print flex items-center justify-between px-5 py-4 border-b border-[#F1F5F9]">
-          <h3 className="font-display text-lg font-semibold text-[#1E293B]">Reçu de paiement</h3>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 flex items-center justify-center rounded-full bg-[#F1F5F9] text-[#475569] hover:text-[#1E293B]"
-            aria-label="Fermer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Thermal / Standard format switcher */}
-        <div className="no-print px-5 pt-4 flex items-center gap-1.5 justify-center">
-          {(['standard', '80mm', '58mm'] as const).map((fmt) => (
-            <button
-              key={fmt}
-              type="button"
-              onClick={() => setFormat(fmt)}
-              className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
-                format === fmt
-                  ? 'bg-[#065F46] text-white'
-                  : 'bg-[#F1F5F9] text-[#475569] hover:text-[#065F46]'
-              }`}
-            >
-              {FORMAT_LABELS[fmt]}
-            </button>
-          ))}
-        </div>
-
-        {/* Ticket Preview & Printable Area */}
-        <div className="p-5 flex justify-center bg-[#F8FAFC] sm:bg-white">
-          <div
-            className={`print-area ${printClass} w-full bg-white text-[#1E293B] border border-[#E2E8F0] rounded-2xl transition-all ${
-              format === '58mm'
-                ? 'max-w-[235px] p-3 font-mono text-[11px] leading-snug'
-                : format === '80mm'
-                ? 'max-w-[302px] p-4 font-mono text-xs leading-snug'
-                : 'max-w-sm p-6 text-sm'
-            }`}
-          >
-            <div className={`text-center border-b border-dashed border-[#CBD5E1] ${isThermal ? 'pb-2.5 space-y-0.5' : 'pb-4 space-y-1'}`}>
-              <h2
-                className={`${
-                  isThermal
-                    ? format === '58mm'
-                      ? 'text-sm font-bold uppercase tracking-wide text-black'
-                      : 'text-base font-bold uppercase tracking-wide text-black'
-                    : 'font-display text-2xl font-semibold text-[#065F46]'
-                }`}
-              >
+    <div
+      onClick={onClose}
+      className="print-modal-root fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/30 backdrop-blur-xs p-0 sm:p-3 overflow-y-auto"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="print-modal-card w-full max-w-sm bg-white border border-[#E2E8F0] shadow-2xl rounded-t-3xl sm:rounded-2xl overflow-hidden my-auto max-h-[95vh] flex flex-col"
+      >
+        <div className="flex-1 overflow-y-auto p-3 flex justify-center bg-[#F8FAFC]">
+          <div className="print-area thermal-80 w-full max-w-[300px] p-3 font-mono text-xs bg-white text-[#1E293B] border border-[#E2E8F0] rounded-xl">
+            <div className="text-center border-b border-dashed border-[#CBD5E1] pb-2 space-y-0.5">
+              <h2 className="text-sm font-bold uppercase text-[#065F46]">
                 {settings.restaurantName}
               </h2>
-              {settings.address && (
-                <p className={`${isThermal ? 'text-[10px]' : 'text-xs'} text-[#475569]`}>
-                  {settings.address}
-                </p>
-              )}
-              <p className={`${isThermal ? 'text-[10px]' : 'text-xs'} text-[#64748B] tabular-nums pt-0.5`}>
+              {settings.address && <p className="text-[10px] text-[#475569]">{settings.address}</p>}
+              <p className="text-[10px] text-[#64748B] tabular-nums">
                 {invoice.invoiceNumber} · {dateStr} {timeStr}
               </p>
-              <p className={`${isThermal ? 'text-[10px] font-semibold' : 'text-xs'} text-[#475569]`}>
-                {originLabel}
-              </p>
-              {order?.customerName && (
-                <p className={`${isThermal ? 'text-[10px]' : 'text-xs'} text-[#64748B]`}>
-                  Client : {order.customerName}
-                </p>
-              )}
+              <p className="text-[10px] font-semibold text-[#475569]">{originLabel}</p>
+              {order?.customerName && <p className="text-[10px] text-[#64748B]">{order.customerName}</p>}
             </div>
 
             {order && order.items.length > 0 && (
-              <div className={`border-b border-dashed border-[#CBD5E1] ${isThermal ? 'py-2.5 space-y-1.5' : 'py-4 space-y-2'}`}>
+              <div className="border-b border-dashed border-[#CBD5E1] py-2 space-y-1">
                 {order.items.map((item, idx) => (
-                  <div
-                    key={`${item.menuItemId}-${idx}`}
-                    className={`flex items-start justify-between gap-2 ${isThermal ? 'text-[11px]' : 'text-sm'}`}
-                  >
+                  <div key={`${item.menuItemId}-${idx}`} className="flex items-start justify-between gap-2 text-[11px]">
                     <div className="min-w-0">
-                      <span className={`${isThermal ? 'font-bold mr-1' : 'font-mono text-xs text-[#059669] font-semibold mr-2'} tabular-nums`}>
-                        {item.quantity}×
-                      </span>
+                      <span className="font-bold mr-1 tabular-nums">{item.quantity}×</span>
                       <span className="break-words">{item.name}</span>
                     </div>
                     <span className="font-mono tabular-nums shrink-0">
@@ -182,79 +115,61 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ invoice, order, sett
               </div>
             )}
 
-            <div className={`${isThermal ? 'pt-2.5 space-y-1' : 'pt-4 space-y-1.5'}`}>
-              {settings.taxRate > 0 && (
-                <div className={`flex justify-between text-[#64748B] ${isThermal ? 'text-[10px]' : 'text-sm'}`}>
+            <div className="pt-2 space-y-1">
+              {settings.taxRate > 0 && invoice.taxAmount > 0 && (
+                <div className="flex justify-between text-[#64748B] text-[10px]">
                   <span>TVA ({settings.taxRate}%)</span>
                   <span className="font-mono tabular-nums">{formatMoney(invoice.taxAmount, currency)}</span>
                 </div>
               )}
               {invoice.discount > 0 && (
-                <div className={`flex justify-between text-[#059669] ${isThermal ? 'text-[10px]' : 'text-sm'}`}>
+                <div className="flex justify-between text-[#059669] text-[10px]">
                   <span>Remise</span>
                   <span className="font-mono tabular-nums">-{formatMoney(invoice.discount, currency)}</span>
                 </div>
               )}
-              <div
-                className={`flex justify-between pt-2 border-t border-dashed border-[#CBD5E1] font-bold text-[#0F172A] ${
-                  format === '58mm' ? 'text-xs' : format === '80mm' ? 'text-sm' : 'text-base'
-                }`}
-              >
+              <div className="flex justify-between pt-1.5 border-t border-dashed border-[#CBD5E1] font-bold text-[#0F172A] text-sm">
                 <span>TOTAL</span>
                 <span className="font-mono tabular-nums">{formatMoney(invoice.total, currency)}</span>
               </div>
-              <div className={`flex justify-between text-[#475569] pt-0.5 ${isThermal ? 'text-[10px]' : 'text-xs'}`}>
+              <div className="flex justify-between text-[#475569] text-[10px]">
                 <span>Paiement</span>
-                <span className="font-semibold">{PAYMENT_LABELS[invoice.paymentMethod]}</span>
+                <span className="font-semibold">{PAYMENT_LABELS[invoice.paymentMethod] || 'Espèces'}</span>
               </div>
               {settings.wifiName && (
-                <div className="pt-2.5 mt-2 border-t border-dashed border-[#CBD5E1] text-center text-[10px] text-[#64748B]">
+                <div className="pt-1.5 border-t border-dashed border-[#CBD5E1] text-center text-[10px] text-[#64748B]">
                   Wi-Fi : <span className="font-mono font-semibold text-[#1E293B]">{settings.wifiName}</span>
                 </div>
               )}
-              <p className="pt-2 text-center text-[10px] text-[#64748B]">
-                Merci pour votre visite !
-              </p>
             </div>
           </div>
         </div>
 
-        {/* Actions: Print, WhatsApp, Copy */}
-        <div className="no-print px-5 py-4 bg-[#F8FAFC] border-t border-[#E2E8F0] space-y-2.5">
-          <div className="grid grid-cols-2 gap-2.5">
+        <div className="no-print px-3 pt-2.5 pb-safe bg-white border-t border-[#E2E8F0] space-y-2">
+          {printNotice && (
+            <p
+              role="alert"
+              className="text-[11px] leading-snug font-medium text-[#92400E] bg-[#FEF3C7] border border-[#FDE68A] rounded-xl px-2.5 py-2 text-center"
+            >
+              {printNotice}
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => window.print()}
-              className="min-h-[44px] flex items-center justify-center gap-2 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors"
+              onClick={handlePrint}
+              className="h-11 flex items-center justify-center gap-1.5 rounded-full bg-[#059669] active:bg-[#047857] text-white text-sm font-semibold"
             >
               <Printer className="w-4 h-4" />
               <span>Imprimer</span>
             </button>
-            <a
-              href={whatsappHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[44px] flex items-center justify-center gap-2 rounded-full bg-[#16A34A] text-white text-sm font-semibold hover:bg-[#15803D] transition-colors"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>WhatsApp</span>
-            </a>
-          </div>
-          <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              onClick={() => void handleCopy()}
-              className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#334155] hover:border-[#059669] hover:text-[#065F46] transition-colors"
+              onClick={handleDownload}
+              className="h-11 flex items-center justify-center gap-1.5 rounded-full border border-[#059669] bg-[#ECFDF5] active:bg-[#D1FAE5] text-[#065F46] text-sm font-semibold"
             >
-              {copied ? <Check className="w-3.5 h-3.5 text-[#059669]" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copied ? 'Copié !' : 'Copier le reçu'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-[40px] px-5 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569] hover:text-[#1E293B]"
-            >
-              Fermer
+              <Download className="w-4 h-4" />
+              <span>Télécharger</span>
             </button>
           </div>
         </div>

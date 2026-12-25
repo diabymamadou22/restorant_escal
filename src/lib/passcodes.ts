@@ -1,8 +1,9 @@
-import type { AccessRole } from '../types';
+import type { AccessRole, CashierAccount } from '../types';
 
 export const PASSCODE_LENGTH = 5;
 const PASSCODE_SALT = 'table-et-feu:';
 const STORAGE_KEY = 'tf_role_passcode_hashes_v1';
+const CASHIERS_STORAGE_KEY = 'tf_cashiers_v1';
 
 // Pure-JS SHA-256 so verification works on HTTPS, localhost, offline PWA, and LAN HTTP tablets
 export function sha256Hex(ascii: string): string {
@@ -108,6 +109,62 @@ function loadStoredHashes(): StoredHashes {
   }
 }
 
+function isValidCashierEntry(val: unknown): val is CashierAccount {
+  if (!val || typeof val !== 'object') return false;
+  const c = val as Partial<CashierAccount>;
+  return (
+    typeof c.id === 'string' &&
+    c.id.trim().length > 0 &&
+    typeof c.name === 'string' &&
+    c.name.trim().length > 0 &&
+    typeof c.pinHash === 'string' &&
+    /^[a-f0-9]{64}$/i.test(c.pinHash) &&
+    typeof c.active === 'boolean'
+  );
+}
+
+export function loadCashiers(): CashierAccount[] {
+  try {
+    if (typeof window === 'undefined') return [];
+    const raw = window.localStorage.getItem(CASHIERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidCashierEntry).map((c) => ({
+      ...c,
+      name: c.name.trim().slice(0, 60),
+      pinHash: c.pinHash.toLowerCase(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveCashiers(list: CashierAccount[]): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(CASHIERS_STORAGE_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function parseSyncedCashiers(jsonStr?: string): CashierAccount[] | null {
+  if (!jsonStr) return null;
+  try {
+    const parsed = JSON.parse(jsonStr) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter(isValidCashierEntry).map((c) => ({
+      ...c,
+      name: c.name.trim().slice(0, 60),
+      pinHash: c.pinHash.toLowerCase(),
+    }));
+  } catch {
+    return null;
+  }
+}
+
 export function getRoleHashes(): Record<AccessRole, string> {
   const stored = loadStoredHashes();
   return {
@@ -136,13 +193,42 @@ export function setRolePasscode(role: AccessRole, newPin: string): void {
   }
 }
 
-export function verifyRolePasscode(pin: string): AccessRole | null {
+export interface PasscodeMatch {
+  role: AccessRole;
+  cashierId?: string;
+  cashierName?: string;
+}
+
+export function verifyPasscodeWithIdentity(
+  pin: string,
+  cashiersList?: CashierAccount[]
+): PasscodeMatch | null {
   if (!/^\d{5}$/.test(pin)) return null;
   const digest = hashPasscode(pin);
   const hashes = getRoleHashes();
-  if (constantTimeEqual(digest, hashes.admin)) return 'admin';
-  if (constantTimeEqual(digest, hashes.cashier)) return 'cashier';
+  if (constantTimeEqual(digest, hashes.admin)) {
+    return { role: 'admin' };
+  }
+
+  const cashiers = cashiersList ?? loadCashiers();
+  if (cashiers.length > 0) {
+    const matched = cashiers.find(
+      (c) => c.active && constantTimeEqual(digest, c.pinHash.toLowerCase())
+    );
+    return matched
+      ? { role: 'cashier', cashierId: matched.id, cashierName: matched.name }
+      : null;
+  }
+
+  // Fallback to default/legacy cashier PIN only when no named cashier accounts exist
+  if (constantTimeEqual(digest, hashes.cashier)) {
+    return { role: 'cashier' };
+  }
   return null;
+}
+
+export function verifyRolePasscode(pin: string): AccessRole | null {
+  return verifyPasscodeWithIdentity(pin)?.role ?? null;
 }
 
 export function applySyncedRoleHashes(hashes: { adminPinHash?: string; cashierPinHash?: string }): void {

@@ -7,9 +7,8 @@ export interface CategoryItem {
 }
 
 const CATEGORIES_STORAGE_KEY = 'tf_custom_categories_v1';
-const DISH_CATEGORY_MAP_KEY = 'tf_dish_custom_categories_v1';
 
-export const BASE_MENU_CATEGORIES: BaseMenuCategory[] = [
+const BASE_MENU_CATEGORIES: BaseMenuCategory[] = [
   'Plats',
   'Burgers',
   'Pizzas',
@@ -38,7 +37,7 @@ export const QUICK_MALI_CATEGORY_SUGGESTIONS: Array<{ label: string; baseCategor
   { label: 'Petit-déjeuner', baseCategory: 'Plats' },
 ];
 
-export function isBaseMenuCategory(value: string): value is BaseMenuCategory {
+function isBaseMenuCategory(value: string): value is BaseMenuCategory {
   return (BASE_MENU_CATEGORIES as string[]).includes(value);
 }
 
@@ -81,41 +80,6 @@ export function saveCategories(categories: CategoryItem[]): void {
   }
 }
 
-export function loadDishCategoryLabels(): Record<string, string> {
-  try {
-    if (typeof window === 'undefined') return {};
-    const raw = window.localStorage.getItem(DISH_CATEGORY_MAP_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, string>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-export function saveDishCategoryLabel(dishId: string, label: string): void {
-  try {
-    if (typeof window === 'undefined') return;
-    const current = loadDishCategoryLabels();
-    if (label.trim()) {
-      current[dishId] = label.trim().slice(0, 40);
-    } else {
-      delete current[dishId];
-    }
-    window.localStorage.setItem(DISH_CATEGORY_MAP_KEY, JSON.stringify(current));
-  } catch {
-    // ignore
-  }
-}
-
-export function getDishDisplayCategory(
-  item: Pick<MenuItem, 'id' | 'category'>,
-  labelOverrides?: Record<string, string>
-): string {
-  const map = labelOverrides ?? loadDishCategoryLabels();
-  return map[item.id] || item.category;
-}
-
 export function getBaseCategoryForLabel(label: string, categories: CategoryItem[]): BaseMenuCategory {
   if (isBaseMenuCategory(label)) return label;
   const match = categories.find((c) => c.label.toLowerCase() === label.trim().toLowerCase());
@@ -124,13 +88,12 @@ export function getBaseCategoryForLabel(label: string, categories: CategoryItem[
 
 export function mergeCategoriesFromMenuItems(
   baseCategories: CategoryItem[],
-  menuItems: Array<Pick<MenuItem, 'id' | 'category'>>,
-  labelOverrides?: Record<string, string>
+  menuItems: Array<Pick<MenuItem, 'category'>>
 ): CategoryItem[] {
   const seen = new Set(baseCategories.map((c) => c.label.trim().toLowerCase()));
   const extras: CategoryItem[] = [];
   menuItems.forEach((item) => {
-    const label = getDishDisplayCategory(item, labelOverrides).trim().slice(0, 40);
+    const label = (item.category || '').trim().slice(0, 40);
     if (!label) return;
     const key = label.toLowerCase();
     if (!seen.has(key)) {

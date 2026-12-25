@@ -1,5 +1,3 @@
-export type StaffRole = 'admin' | 'manager' | 'waiter' | 'kitchen';
-
 export type BaseMenuCategory = 'Plats' | 'Burgers' | 'Pizzas' | 'Bowls' | 'Desserts' | 'Boissons';
 
 export type MenuCategory = string;
@@ -16,19 +14,7 @@ export type PaymentMethod = 'unpaid' | 'card' | 'contactless' | 'cash' | 'online
 
 export type PaidMethod = 'card' | 'contactless' | 'cash' | 'online';
 
-export type LoyaltyTier = 'Bronze' | 'Argent' | 'Or';
-
 export type CurrencyCode = 'EUR' | 'USD' | 'CHF' | 'XOF';
-
-export interface StaffMember {
-  id: string;
-  displayName: string;
-  role: StaffRole;
-  station?: string;
-  active: boolean;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
 
 export interface MenuItem {
   id: string;
@@ -101,49 +87,6 @@ export interface Invoice {
   issuedAt?: unknown;
 }
 
-export interface LoyaltyCustomer {
-  id: string;
-  displayName: string;
-  memberCode: string;
-  points: number;
-  visits: number;
-  tier: LoyaltyTier;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
-export interface Reward {
-  id: string;
-  title: string;
-  description?: string;
-  pointsCost: number;
-  discountAmount: number;
-  active: boolean;
-  updatedAt?: unknown;
-}
-
-export interface DeliveryChannel {
-  id: string;
-  name: string;
-  enabled: boolean;
-  autoAccept: boolean;
-  commissionPercent: number;
-  ordersCount: number;
-  revenue: number;
-  updatedAt?: unknown;
-}
-
-export interface InventoryLog {
-  id: string;
-  itemId: string;
-  itemName: string;
-  delta: number;
-  newStock: number;
-  reason: string;
-  updatedBy: string;
-  createdAt?: unknown;
-}
-
 export interface RestaurantSettings {
   restaurantName: string;
   address?: string;
@@ -155,8 +98,36 @@ export interface RestaurantSettings {
   updatedAt?: unknown;
 }
 
+export type ExpenseCategory =
+  | 'Achats'
+  | 'Salaires'
+  | 'Loyer'
+  | 'Énergie'
+  | 'Transport'
+  | 'Entretien'
+  | 'Autre';
+
+export interface Expense {
+  id: string;
+  label: string;
+  category: ExpenseCategory;
+  amount: number;
+  date: string;
+  note?: string;
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CashierAccount {
+  id: string;
+  name: string;
+  pinHash: string;
+  active: boolean;
+}
+
 export type AccessRole = 'admin' | 'cashier';
 
 export type AppView = 'menu' | 'cashier' | 'admin';
 
-export type AdminTab = 'orders' | 'places' | 'inventory' | 'settings';
+export type AdminTab = 'orders' | 'expenses' | 'places' | 'inventory' | 'settings';

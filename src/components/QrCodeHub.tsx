@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import {
-  AlertTriangle,
   Check,
   Copy,
+  Download,
   ExternalLink,
-  Globe,
+  Loader2,
   Pencil,
   Plus,
   Printer,
@@ -15,9 +15,10 @@ import {
   X,
 } from 'lucide-react';
 import type { DiningTable, TableZone } from '../types';
+import { DEFAULT_PUBLIC_APP_URL } from '../lib/constants';
+import { escapeHtml, printCustomDocument } from '../lib/print';
 
 const ZONES: TableZone[] = ['Salle', 'Terrasse', 'Comptoir'];
-const QR_BASE_URL_KEY = 'tf_public_qr_base_url_v1';
 
 function normalizeBaseUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -41,40 +42,36 @@ function isValidHttpOrigin(raw: string): boolean {
   }
 }
 
-function toPublicOrigin(origin: string): string {
-  return origin.replace('://ais-dev-', '://ais-pre-');
-}
-
-function isPrivateDevUrl(url: string): boolean {
-  return /^https?:\/\/ais-dev-/i.test(url.trim());
-}
-
-function isAiStudioPreviewUrl(url: string): boolean {
-  return /^https?:\/\/ais-(dev|pre)-/i.test(url.trim());
+function isNonPublicOrigin(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.startsWith('ais-dev-') ||
+      host.startsWith('ais-pre-') ||
+      host.endsWith('.run.app')
+    );
+  } catch {
+    return true;
+  }
 }
 
 function getDefaultPublicBaseUrl(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_PUBLIC_APP_URL;
   const currentOrigin = normalizeBaseUrl(window.location.origin);
-  const currentIsPreview = isAiStudioPreviewUrl(currentOrigin);
-
-  try {
-    const saved = window.localStorage.getItem(QR_BASE_URL_KEY);
-    const normalizedSaved = saved ? normalizeBaseUrl(saved) : '';
-    if (
-      normalizedSaved &&
-      isValidHttpOrigin(normalizedSaved) &&
-      !isPrivateDevUrl(normalizedSaved) &&
-      // Never let an old ais-pre preview URL override a real published domain
-      (currentIsPreview || !isAiStudioPreviewUrl(normalizedSaved))
-    ) {
-      return normalizedSaved;
-    }
-  } catch {
-    // ignore
-  }
-  return currentIsPreview ? toPublicOrigin(currentOrigin) : currentOrigin;
+  return !currentOrigin || isNonPublicOrigin(currentOrigin)
+    ? DEFAULT_PUBLIC_APP_URL
+    : currentOrigin;
 }
+
+const QR_OPTIONS: QRCode.QRCodeToDataURLOptions = {
+  width: 512,
+  margin: 4,
+  errorCorrectionLevel: 'M',
+  // Maximum black/white contrast ensures instant scanning on all phone cameras
+  color: { dark: '#000000', light: '#FFFFFF' },
+};
 
 export interface TableFormPayload {
   id?: string;
@@ -89,7 +86,7 @@ interface QrCodeHubProps {
   restaurantName: string;
   onOpenGuestMenu: (table?: DiningTable) => void;
   onSaveTable: (payload: TableFormPayload) => Promise<string>;
-  onDeleteTable: (table: DiningTable) => Promise<{ hiddenLocally?: boolean }>;
+  onDeleteTable: (table: DiningTable) => Promise<void>;
 }
 
 interface QrTile {
@@ -111,18 +108,12 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   const [tiles, setTiles] = useState<QrTile[]>([]);
   const [generalQr, setGeneralQr] = useState<{ url: string; dataUrl: string } | null>(null);
   const [zoneFilter, setZoneFilter] = useState<'Toutes' | TableZone>('Toutes');
-  const [qrBaseUrl, setQrBaseUrl] = useState<string>(() => getDefaultPublicBaseUrl());
-  const [qrBaseDraft, setQrBaseDraft] = useState<string>(() => getDefaultPublicBaseUrl());
-  const [showUrlEditor, setShowUrlEditor] = useState(() =>
-    isAiStudioPreviewUrl(getDefaultPublicBaseUrl())
-  );
-  const [urlSavedNotice, setUrlSavedNotice] = useState(false);
+  const [qrBaseUrl] = useState<string>(() => getDefaultPublicBaseUrl());
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [printOnlyId, setPrintOnlyId] = useState<string | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; printId?: string } | null>(null);
+  const [downloadingAll, setDownloadingAll] = useState(false);
 
-  // Add / edit place modal state
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<DiningTable | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -134,46 +125,39 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const resolvedBase = useMemo(() => {
+    const normalized = normalizeBaseUrl(qrBaseUrl);
+    return isValidHttpOrigin(normalized) ? normalized : DEFAULT_PUBLIC_APP_URL;
+  }, [qrBaseUrl]);
+
   useEffect(() => {
     let active = true;
-    const normalized = normalizeBaseUrl(qrBaseUrl);
-    const base = isValidHttpOrigin(normalized) ? normalized : getDefaultPublicBaseUrl();
 
     const generateAll = async () => {
-      const generalUrl = `${base}/?menu=1`;
+      const generalUrl = `${resolvedBase}/?menu=1`;
       try {
-        const generalDataUrl = await QRCode.toDataURL(generalUrl, {
-          width: 480,
-          margin: 4,
-          errorCorrectionLevel: 'M',
-          color: { dark: '#000000', light: '#FFFFFF' },
-        });
+        const generalDataUrl = await QRCode.toDataURL(generalUrl, QR_OPTIONS);
         if (active) setGeneralQr({ url: generalUrl, dataUrl: generalDataUrl });
       } catch {
-        // skip
+        // ignore
       }
 
       const sorted = [...tables].sort((a, b) => a.number - b.number);
       const results: QrTile[] = [];
       for (const t of sorted) {
-        const url = `${base}/?menu=1&table=${encodeURIComponent(t.id)}&name=${encodeURIComponent(t.name)}`;
+        const url = `${resolvedBase}/?menu=1&table=${encodeURIComponent(t.id)}&name=${encodeURIComponent(t.name)}`;
         try {
-          const dataUrl = await QRCode.toDataURL(url, {
-            width: 480,
-            margin: 4,
-            errorCorrectionLevel: 'M',
-            color: { dark: '#000000', light: '#FFFFFF' },
-          });
+          const dataUrl = await QRCode.toDataURL(url, QR_OPTIONS);
           results.push({
             id: t.id,
             title: t.name,
-            subtitle: `N° ${t.number} · ${t.zone} · ${t.seats} place${t.seats > 1 ? 's' : ''}`,
+            subtitle: `N°${t.number} · ${t.zone} · ${t.seats} pl.`,
             url,
             dataUrl,
             table: t,
           });
         } catch {
-          // skip
+          // ignore
         }
       }
       if (active) setTiles(results);
@@ -183,67 +167,320 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
     return () => {
       active = false;
     };
-  }, [tables, qrBaseUrl]);
-
-  const saveBaseUrl = (value: string) => {
-    setQrBaseDraft(value);
-    const rawTrimmed = value.trim();
-    if (!rawTrimmed) {
-      const fallback = getDefaultPublicBaseUrl();
-      setQrBaseUrl(fallback);
-      try {
-        window.localStorage.removeItem(QR_BASE_URL_KEY);
-      } catch {
-        // ignore
-      }
-      return;
-    }
-
-    const clean = normalizeBaseUrl(rawTrimmed);
-    if (!isValidHttpOrigin(clean)) return;
-
-    const finalOrigin = isPrivateDevUrl(clean) ? toPublicOrigin(clean) : clean;
-    setQrBaseUrl(finalOrigin);
-    try {
-      if (!isPrivateDevUrl(finalOrigin)) {
-        window.localStorage.setItem(QR_BASE_URL_KEY, finalOrigin);
-      } else {
-        window.localStorage.removeItem(QR_BASE_URL_KEY);
-      }
-    } catch {
-      // ignore
-    }
-  };
+  }, [tables, resolvedBase]);
 
   const visibleTiles = useMemo(
-    () =>
-      zoneFilter === 'Toutes'
-        ? tiles
-        : tiles.filter((tile) => tile.table.zone === zoneFilter),
+    () => (zoneFilter === 'Toutes' ? tiles : tiles.filter((tile) => tile.table.zone === zoneFilter)),
     [tiles, zoneFilter]
   );
 
-  const copyLink = async (tile: QrTile) => {
+  const copyLink = async (id: string, url: string) => {
     try {
-      await navigator.clipboard.writeText(tile.url);
-      setCopiedId(tile.id);
-      setTimeout(() => setCopiedId(null), 1800);
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1600);
     } catch {
       // ignore
     }
   };
 
+  const downloadPng = (dataUrl: string, fileLabel: string) => {
+    const safeName =
+      fileLabel
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'qr';
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = `qr-${safeName}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const getAllPrintableCards = () => {
+    const cards: Array<{ id: string; title: string; subtitle: string; dataUrl: string }> = [];
+    if (generalQr) {
+      cards.push({
+        id: '__menu__',
+        title: 'QR Menu Général',
+        subtitle: 'Comptoir ou toute table',
+        dataUrl: generalQr.dataUrl,
+      });
+    }
+    tiles.forEach((t) => {
+      cards.push({
+        id: t.id,
+        title: t.title,
+        subtitle: t.subtitle,
+        dataUrl: t.dataUrl,
+      });
+    });
+    return cards;
+  };
+
+  const printCards = (
+    cards: Array<{ title: string; subtitle: string; dataUrl: string }>,
+    docTitle: string,
+    singleMode: boolean
+  ) => {
+    if (cards.length === 0) return;
+
+    const gridCols = singleMode ? '1fr' : 'repeat(2, minmax(0, 1fr))';
+    const qrSize = singleMode ? '85mm' : '56mm';
+
+    const scopedCss = `
+      @page {
+        size: A4 portrait;
+        margin: 10mm;
+      }
+      @media print {
+        #tf-print-root {
+          background: #FFFFFF;
+          color: #000000;
+          font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+        #tf-print-root * { box-sizing: border-box; }
+        #tf-print-root .qr-print-grid {
+          display: grid;
+          grid-template-columns: ${gridCols};
+          gap: 8mm;
+          width: 100%;
+          ${singleMode ? 'max-width: 130mm; margin: 15mm auto 0;' : ''}
+        }
+        #tf-print-root .qr-print-card {
+          border: 1.5px solid #065F46;
+          border-radius: 12px;
+          padding: ${singleMode ? '10mm' : '6mm'};
+          text-align: center;
+          background: #FFFFFF;
+          break-inside: avoid;
+          page-break-inside: avoid;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 3mm;
+        }
+        #tf-print-root .qr-print-brand {
+          font-size: ${singleMode ? '12pt' : '9pt'};
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.08em;
+          color: #059669;
+          margin: 0;
+        }
+        #tf-print-root .qr-print-title {
+          font-size: ${singleMode ? '22pt' : '16pt'};
+          font-weight: 700;
+          color: #0F172A;
+          margin: 0;
+          line-height: 1.15;
+        }
+        #tf-print-root .qr-print-sub {
+          font-size: ${singleMode ? '11pt' : '9pt'};
+          color: #475569;
+          margin: 0;
+        }
+        #tf-print-root .qr-print-img-wrap {
+          border: 1px solid #E2E8F0;
+          border-radius: 8px;
+          padding: 3mm;
+          background: #FFFFFF;
+        }
+        #tf-print-root .qr-print-img {
+          width: ${qrSize};
+          height: ${qrSize};
+          display: block;
+          image-rendering: pixelated;
+        }
+        #tf-print-root .qr-print-cta {
+          font-size: ${singleMode ? '12pt' : '9.5pt'};
+          font-weight: 700;
+          color: #065F46;
+          margin: 0;
+        }
+      }
+    `;
+
+    const cardsHtml = cards
+      .map(
+        (c) => `
+      <div class="qr-print-card">
+        <p class="qr-print-brand">${escapeHtml(restaurantName)}</p>
+        <h3 class="qr-print-title">${escapeHtml(c.title)}</h3>
+        <p class="qr-print-sub">${escapeHtml(c.subtitle)}</p>
+        <div class="qr-print-img-wrap">
+          <img class="qr-print-img" src="${c.dataUrl}" alt="${escapeHtml(c.title)}" />
+        </div>
+        <p class="qr-print-cta">Scannez pour commander</p>
+      </div>`
+      )
+      .join('');
+
+    printCustomDocument(docTitle, `<div class="qr-print-grid">${cardsHtml}</div>`, scopedCss, {
+      onBlocked: (reason) => {
+        setNotice({
+          text:
+            reason === 'sandbox'
+              ? "Impression bloquée dans cet aperçu. Ouvrez dans votre navigateur (Vercel) ou utilisez « Télécharger tout »."
+              : "Impression directe bloquée par ce navigateur. Utilisez « Télécharger tout » ou ouvrez dans Chrome / Safari.",
+        });
+      },
+    });
+  };
+
   const printAll = () => {
-    setPrintOnlyId(null);
-    window.setTimeout(() => window.print(), 50);
+    const cards = getAllPrintableCards();
+    printCards(cards, `QR Codes - ${restaurantName}`, false);
   };
 
   const printOne = (id: string) => {
-    setPrintOnlyId(id);
-    window.setTimeout(() => {
-      window.print();
-      window.setTimeout(() => setPrintOnlyId(null), 300);
-    }, 60);
+    const cards = getAllPrintableCards().filter((c) => c.id === id);
+    if (cards.length === 0) return;
+    printCards(cards, `QR ${cards[0].title}`, true);
+  };
+
+  const drawRoundedRect = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number
+  ) => {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  };
+
+  const loadImage = (src: string) =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('image-load-error'));
+      img.src = src;
+    });
+
+  const downloadAllQrCodes = async () => {
+    const cards = getAllPrintableCards();
+    if (cards.length === 0 || downloadingAll) return;
+
+    setDownloadingAll(true);
+    try {
+      const cols = Math.min(3, Math.max(1, cards.length));
+      const rows = Math.ceil(cards.length / cols);
+      const cardW = 420;
+      const cardH = 520;
+      const gap = 36;
+      const padX = 48;
+      const headerH = 96;
+      const padBottom = 48;
+
+      const canvasW = padX * 2 + cols * cardW + (cols - 1) * gap;
+      const canvasH = headerH + rows * cardH + (rows - 1) * gap + padBottom;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = canvasW;
+      canvas.height = canvasH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('canvas-unavailable');
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvasW, canvasH);
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#065F46';
+      ctx.font = 'bold 34px Georgia, serif';
+      ctx.fillText(restaurantName || 'Menu QR', canvasW / 2, 52);
+      ctx.fillStyle = '#64748B';
+      ctx.font = '600 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`${cards.length} QR code${cards.length > 1 ? 's' : ''} · Scannez pour commander`, canvasW / 2, 80);
+
+      const loadedImages = await Promise.all(cards.map((c) => loadImage(c.dataUrl)));
+
+      cards.forEach((card, index) => {
+        const col = index % cols;
+        const row = Math.floor(index / cols);
+        const x = padX + col * (cardW + gap);
+        const y = headerH + row * (cardH + gap);
+
+        // Card background + border
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = card.id === '__menu__' ? '#059669' : '#CBD5E1';
+        ctx.lineWidth = 3;
+        drawRoundedRect(ctx, x, y, cardW, cardH, 22);
+        ctx.fill();
+        ctx.stroke();
+
+        const cx = x + cardW / 2;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#059669';
+        ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
+        ctx.fillText((restaurantName || '').toUpperCase().slice(0, 32), cx, y + 34);
+
+        ctx.fillStyle = '#0F172A';
+        ctx.font = 'bold 26px Georgia, serif';
+        ctx.fillText(card.title.slice(0, 26), cx, y + 68);
+
+        ctx.fillStyle = '#64748B';
+        ctx.font = '500 16px system-ui, -apple-system, sans-serif';
+        ctx.fillText(card.subtitle.slice(0, 34), cx, y + 94);
+
+        // Crisp QR code box
+        const qrSize = 320;
+        const qrX = x + (cardW - qrSize) / 2;
+        const qrY = y + 114;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = '#E2E8F0';
+        ctx.lineWidth = 2;
+        drawRoundedRect(ctx, qrX - 10, qrY - 10, qrSize + 20, qrSize + 20, 14);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(loadedImages[index], qrX, qrY, qrSize, qrSize);
+        ctx.imageSmoothingEnabled = true;
+
+        ctx.fillStyle = '#065F46';
+        ctx.font = 'bold 18px system-ui, -apple-system, sans-serif';
+        ctx.fillText('Scannez pour commander', cx, y + cardH - 28);
+      });
+
+      const safeRest =
+        (restaurantName || 'restaurant')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || 'restaurant';
+
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = `qr-tous-${safeRest}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      setNotice({
+        text: `Planche téléchargée (${cards.length} QR codes).`,
+      });
+    } catch {
+      setNotice({
+        text: 'Impossible de générer la planche QR.',
+      });
+    } finally {
+      setDownloadingAll(false);
+    }
   };
 
   const openAdd = () => {
@@ -272,7 +509,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
     const num = Math.max(1, Math.min(500, Math.round(Number(number) || 1)));
     const trimmed = name.trim();
     if (!trimmed) {
-      setError('Indiquez le nom de la place.');
+      setError('Indiquez le nom.');
       return;
     }
     const seatCount = Math.max(1, Math.min(40, Math.round(Number(seats) || 2)));
@@ -291,14 +528,12 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
       setZoneFilter('Toutes');
       setHighlightId(savedId);
       setNotice({
-        text: editing
-          ? `« ${trimmed} » mise à jour — son code QR est à jour.`
-          : `« ${trimmed} » ajoutée — son code QR est prêt à imprimer !`,
+        text: editing ? `« ${trimmed} » modifiée.` : `« ${trimmed} » ajoutée.`,
         printId: savedId,
       });
-      window.setTimeout(() => setHighlightId(null), 4500);
+      window.setTimeout(() => setHighlightId(null), 3500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erreur lors de l'enregistrement.");
+      setError(err instanceof Error ? err.message : "Erreur d'enregistrement.");
     } finally {
       setSaving(false);
     }
@@ -306,182 +541,70 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
 
   const handleDelete = async (table: DiningTable) => {
     try {
-      const res = await onDeleteTable(table);
+      await onDeleteTable(table);
       setConfirmDeleteId(null);
-      setNotice({
-        text: res.hiddenLocally
-          ? `« ${table.name} » supprimée de cet appareil.`
-          : `« ${table.name} » supprimée.`,
-      });
+      setNotice({ text: `« ${table.name} » supprimée.` });
     } catch (err) {
       setNotice({
-        text: err instanceof Error ? err.message : 'Impossible de supprimer cette place.',
+        text: err instanceof Error ? err.message : 'Suppression impossible.',
       });
     }
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="font-display text-2xl font-semibold text-[#1E293B]">
-            Places &amp; Codes QR ({tables.length})
-          </h2>
-          <p className="text-xs text-[#64748B] mt-0.5">
-            Ajoutez une place : son code QR est généré aussitôt pour imprimer, modifier ou supprimer.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap shrink-0">
-          {visibleTiles.length > 0 && (
-            <button
-              type="button"
-              onClick={printAll}
-              className="min-h-[42px] px-4 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-xs font-semibold flex items-center justify-center gap-2 hover:border-[#059669] hover:text-[#065F46] transition-colors"
-            >
-              <Printer className="w-4 h-4" />
-              <span>Imprimer tout</span>
-            </button>
+    <div className="space-y-2.5">
+      <div className="no-print flex items-center justify-between gap-2 flex-wrap">
+        <h2 className="font-display text-lg font-semibold text-[#1E293B]">
+          Places &amp; QR ({tables.length})
+        </h2>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {(generalQr || tiles.length > 0) && (
+            <>
+              <button
+                type="button"
+                onClick={printAll}
+                className="h-9 sm:h-8 px-3 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-xs font-semibold flex items-center gap-1 hover:border-[#059669]"
+              >
+                <Printer className="w-3.5 h-3.5 text-[#059669]" />
+                <span>Imprimer tout</span>
+              </button>
+              <button
+                type="button"
+                disabled={downloadingAll}
+                onClick={() => void downloadAllQrCodes()}
+                className="h-9 sm:h-8 px-3 rounded-full border border-[#059669] bg-[#ECFDF5] text-[#065F46] text-xs font-semibold flex items-center gap-1 hover:bg-[#D1FAE5] disabled:opacity-60"
+              >
+                {downloadingAll ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>Télécharger tout</span>
+              </button>
+            </>
           )}
           <button
             type="button"
             onClick={openAdd}
-            className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:bg-[#047857] transition-colors shadow-sm"
+            className="h-9 sm:h-8 px-3 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center gap-1 hover:bg-[#047857]"
           >
-            <Plus className="w-4 h-4" />
-            <span>Ajouter une place</span>
+            <Plus className="w-3.5 h-3.5" />
+            <span>Ajouter</span>
           </button>
         </div>
       </div>
 
-      {/* Public QR URL bar (fixes 403 error from private ais-dev URL) */}
-      <div className="no-print bg-white border border-[#E2E8F0] rounded-2xl px-4 py-3 space-y-2.5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs text-[#475569] min-w-0">
-            <Globe className="w-4 h-4 text-[#059669] shrink-0" />
-            <span className="truncate">
-              Lien public QR :{' '}
-              <strong className="font-mono text-[#065F46]">{qrBaseUrl}</strong>
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowUrlEditor((v) => !v)}
-            className="text-xs font-semibold text-[#059669] hover:text-[#047857] self-start sm:self-auto shrink-0"
-          >
-            {showUrlEditor ? 'Fermer' : 'Changer le lien'}
-          </button>
-        </div>
-
-        {isAiStudioPreviewUrl(qrBaseUrl) && (
-          <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] rounded-xl px-3.5 py-3 text-xs space-y-2">
-            <div className="flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#DC2626]" />
-              <div className="space-y-1">
-                <p className="font-bold">
-                  Collez votre lien Vercel pour activer le scan sur téléphone
-                </p>
-                <p className="leading-relaxed">
-                  Le lien actuel (<strong className="font-mono">ais-dev / ais-pre</strong>) est un aperçu privé. Collez ci-dessous l’adresse de votre déploiement <strong>Vercel</strong> (ou ouvrez l’application directement sur Vercel) : tous les QR codes s’y mettront à jour aussitôt.
-                </p>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {!isAiStudioPreviewUrl(qrBaseUrl) && (
-          <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] rounded-xl px-3 py-2 text-xs flex items-center justify-between gap-2">
-            <span>
-              {urlSavedNotice
-                ? 'Lien public enregistré — tous les QR codes sont prêts pour téléphone !'
-                : 'Lien public actif — prêt pour les téléphones clients.'}
-            </span>
-            <a
-              href={`${qrBaseUrl}/?menu=1`}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold underline inline-flex items-center gap-1 shrink-0"
-            >
-              <ExternalLink className="w-3 h-3" />
-              <span>Tester</span>
-            </a>
-          </div>
-        )}
-
-        {showUrlEditor && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              saveBaseUrl(qrBaseDraft);
-              const cleaned = normalizeBaseUrl(qrBaseDraft);
-              if (cleaned && isValidHttpOrigin(cleaned)) {
-                setQrBaseDraft(isPrivateDevUrl(cleaned) ? toPublicOrigin(cleaned) : cleaned);
-                setUrlSavedNotice(true);
-                window.setTimeout(() => setUrlSavedNotice(false), 4000);
-              }
-            }}
-            className="pt-1 space-y-2"
-          >
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                inputMode="url"
-                value={qrBaseDraft}
-                onChange={(e) => setQrBaseDraft(e.target.value)}
-                onBlur={() => {
-                  const trimmed = qrBaseDraft.trim();
-                  if (!trimmed) {
-                    setQrBaseDraft(qrBaseUrl);
-                    return;
-                  }
-                  const cleaned = normalizeBaseUrl(trimmed);
-                  if (cleaned && isValidHttpOrigin(cleaned)) {
-                    saveBaseUrl(trimmed);
-                    setQrBaseDraft(isPrivateDevUrl(cleaned) ? toPublicOrigin(cleaned) : cleaned);
-                  }
-                }}
-                placeholder="https://votre-app.vercel.app"
-                className="flex-1 min-h-[38px] px-3 rounded-xl border border-[#CBD5E1] text-xs font-mono text-[#1E293B]"
-              />
-              <button
-                type="submit"
-                className="min-h-[38px] px-4 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] shrink-0"
-              >
-                Appliquer
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const cur = normalizeBaseUrl(window.location.origin);
-                  const target = isPrivateDevUrl(cur) ? toPublicOrigin(cur) : cur;
-                  saveBaseUrl(target);
-                  setQrBaseDraft(target);
-                }}
-                className="min-h-[38px] px-3.5 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] text-xs font-semibold text-[#475569] hover:border-[#059669] shrink-0"
-              >
-                Adresse actuelle
-              </button>
-            </div>
-            <p className="text-[11px] text-[#64748B]">
-              Collez votre adresse Vercel (ex. <span className="font-mono">https://mon-resto.vercel.app</span>). Seul le domaine est conservé et tous vos QR codes ouvrent directement la carte des plats.
-            </p>
-          </form>
-        )}
-      </div>
-
-      {/* Zone filters */}
       {tables.length > 0 && (
-        <div className="no-print flex items-center gap-1 p-1 bg-white border border-[#E2E8F0] rounded-full self-start w-fit overflow-x-auto max-w-full">
+        <div className="no-print flex items-center gap-1 overflow-x-auto no-scrollbar">
           {(['Toutes', ...ZONES] as const).map((z) => (
             <button
               key={z}
               type="button"
               onClick={() => setZoneFilter(z)}
-              className={`min-h-[36px] px-4 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              className={`h-7 px-2.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 ${
                 zoneFilter === z
                   ? 'bg-[#065F46] text-white'
-                  : 'text-[#64748B] hover:text-[#1E293B]'
+                  : 'bg-white border border-[#E2E8F0] text-[#475569]'
               }`}
             >
               {z}
@@ -490,265 +613,278 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
         </div>
       )}
 
-      {/* Instant feedback banner after adding / editing / deleting */}
       {notice && (
-        <div className="no-print bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-4 py-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="no-print bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2">
           <span>{notice.text}</span>
           <div className="flex items-center gap-2 shrink-0">
             {notice.printId && (
               <button
                 type="button"
                 onClick={() => printOne(notice.printId!)}
-                className="min-h-[34px] px-3.5 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center gap-1.5"
+                className="h-6 px-2.5 rounded-full bg-[#059669] text-white text-[11px] font-semibold flex items-center gap-1"
               >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Imprimer maintenant</span>
+                <Printer className="w-3 h-3" />
+                <span>Imprimer</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              className="underline font-semibold"
-            >
-              Fermer
+            <button type="button" onClick={() => setNotice(null)} className="underline font-semibold">
+              OK
             </button>
           </div>
         </div>
       )}
 
-      {/* Grid of places with QR code */}
-      {visibleTiles.length === 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-stretch">
-          {generalQr && (
-            <div className="print-area qr-grid bg-white border-2 border-[#059669]/30 rounded-3xl p-6 flex flex-col items-center text-center justify-between gap-4 shadow-sm">
-              <div>
-                <p className="text-xs font-semibold tracking-wider uppercase text-[#059669]">
-                  {restaurantName}
-                </p>
-                <h3 className="font-display text-2xl font-semibold text-[#1E293B] mt-1">
-                  Menu des plats (QR direct)
-                </h3>
-                <p className="text-xs text-[#64748B] mt-0.5">
-                  Ouvre directement la carte pour commander
-                </p>
-              </div>
-              <div className="p-3 bg-[#F4F7F5] rounded-2xl border border-[#E2E8F0]">
-                <img
-                  src={generalQr.dataUrl}
-                  alt="QR Menu des plats"
-                  className="w-44 h-44 object-contain rounded-lg"
-                />
-              </div>
-              <p className="text-xs font-semibold text-[#065F46]">
-                Scannez pour voir les plats et commander
+      {/* Printable QR Grid: always includes general QR Menu + table QR codes */}
+      <div className="print-area qr-grid grid gap-2 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {generalQr && (
+          <div className="bg-white border border-[#A7F3D0] rounded-2xl p-3 flex flex-col items-center text-center justify-between gap-2 break-inside-avoid">
+            <div>
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-[#059669]">
+                {restaurantName}
               </p>
-              <div className="no-print flex items-center gap-2 w-full">
+              <h3 className="font-display text-xl font-semibold text-[#1E293B] leading-tight">
+                QR Menu Général
+              </h3>
+              <p className="text-[11px] text-[#64748B]">Comptoir ou toute table</p>
+            </div>
+
+            <div className="p-2 bg-white rounded-xl border border-[#E2E8F0]">
+              <img
+                src={generalQr.dataUrl}
+                alt="QR Menu Général"
+                className="w-40 h-40 object-contain"
+              />
+            </div>
+
+            <p className="text-[11px] font-semibold text-[#065F46]">
+              Scannez pour commander
+            </p>
+
+            <div className="no-print w-full space-y-1.5 pt-1.5 border-t border-[#F1F5F9]">
+              <div className="flex items-center gap-1.5 w-full">
                 <button
                   type="button"
                   onClick={() => printOne('__menu__')}
-                  className="flex-1 min-h-[38px] px-3 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[#047857]"
+                  className="flex-1 h-8 px-2.5 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Imprimer</span>
                 </button>
                 <button
                   type="button"
+                  onClick={() => downloadPng(generalQr.dataUrl, 'menu-general')}
+                  className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                  title="Télécharger PNG"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => onOpenGuestMenu(undefined)}
-                  className="min-h-[38px] px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] hover:border-[#059669] hover:text-[#065F46] flex items-center gap-1.5"
+                  className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                  title="Tester la commande"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Voir le menu</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void copyLink('__menu__', generalQr.url)}
+                  className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                  title="Copier le lien"
+                >
+                  {copiedId === '__menu__' ? (
+                    <Check className="w-3.5 h-3.5 text-[#059669]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
                 </button>
               </div>
+              <a
+                href={generalQr.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="block text-[10px] font-mono text-[#64748B] truncate hover:text-[#059669]"
+              >
+                {generalQr.url}
+              </a>
             </div>
-          )}
+          </div>
+        )}
 
-          <div className="bg-white border border-[#E2E8F0] rounded-3xl p-10 text-center flex flex-col items-center justify-center space-y-3">
-            <QrCode className="w-10 h-10 text-[#059669] mx-auto opacity-75" />
-            <p className="font-display text-xl font-semibold text-[#1E293B]">
-              {tables.length === 0
-                ? 'Aucune place enregistrée'
-                : 'Aucune place dans cette zone'}
-            </p>
-            <p className="text-xs text-[#64748B] max-w-sm mx-auto">
-              Créez une place (ex. Table 1, Terrasse A) pour obtenir son propre QR code identifiant automatiquement la table.
+        {visibleTiles.map((tile) => {
+          const isHighlighted = highlightId === tile.id;
+          const isConfirming = confirmDeleteId === tile.id;
+
+          return (
+            <div
+              key={tile.id}
+              className={`bg-white rounded-2xl p-3 flex flex-col items-center text-center justify-between gap-2 break-inside-avoid ${
+                isHighlighted ? 'border-2 border-[#059669]' : 'border border-[#E2E8F0]'
+              }`}
+            >
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-[#059669]">
+                  {restaurantName}
+                </p>
+                <h3 className="font-display text-xl font-semibold text-[#1E293B] leading-tight">
+                  {tile.title}
+                </h3>
+                <p className="text-[11px] text-[#64748B] flex items-center justify-center gap-1">
+                  <span>{tile.subtitle}</span>
+                  <Users className="w-3 h-3 text-[#059669]" />
+                </p>
+              </div>
+
+              <div className="p-2 bg-white rounded-xl border border-[#E2E8F0]">
+                <img
+                  src={tile.dataUrl}
+                  alt={`QR ${tile.title}`}
+                  className="w-40 h-40 object-contain"
+                />
+              </div>
+
+              <p className="text-[11px] font-semibold text-[#065F46]">
+                Scannez pour commander
+              </p>
+
+              <div className="no-print w-full space-y-1.5 pt-1.5 border-t border-[#F1F5F9]">
+                <div className="flex items-center gap-1.5 w-full">
+                  <button
+                    type="button"
+                    onClick={() => printOne(tile.id)}
+                    className="flex-1 h-8 px-2.5 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Imprimer</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadPng(tile.dataUrl, tile.title)}
+                    className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                    title="Télécharger PNG"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenGuestMenu(tile.table)}
+                    className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                    title="Tester la commande"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copyLink(tile.id, tile.url)}
+                    className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
+                    title="Copier le lien"
+                  >
+                    {copiedId === tile.id ? (
+                      <Check className="w-3.5 h-3.5 text-[#059669]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+
+                {isConfirming ? (
+                  <div className="flex items-center gap-1.5 w-full">
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete(tile.table)}
+                      className="flex-1 h-7 rounded-full bg-[#DC2626] text-white text-xs font-semibold"
+                    >
+                      OK
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="flex-1 h-7 rounded-full border border-[#CBD5E1] bg-white text-[#475569] text-xs font-semibold"
+                    >
+                      Non
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 w-full">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(tile.table)}
+                      className="flex-1 h-7 px-2 rounded-full border border-[#CBD5E1] bg-white text-[11px] font-medium text-[#1E293B] hover:border-[#059669] flex items-center justify-center gap-1"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>Modifier</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(tile.id)}
+                      className="h-7 px-2.5 rounded-full border border-[#FECACA] bg-[#FEF2F2] text-[11px] font-medium text-[#DC2626] flex items-center justify-center"
+                      aria-label="Supprimer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+
+                <a
+                  href={tile.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block text-[10px] font-mono text-[#64748B] truncate hover:text-[#059669]"
+                >
+                  {tile.url}
+                </a>
+              </div>
+            </div>
+          );
+        })}
+
+        {visibleTiles.length === 0 && (
+          <div className="no-print bg-white border border-[#E2E8F0] rounded-2xl p-5 text-center flex flex-col items-center justify-center gap-2">
+            <QrCode className="w-7 h-7 text-[#059669] opacity-75" />
+            <p className="font-display text-base font-semibold text-[#1E293B]">
+              {tables.length === 0 ? 'Aucune table créée' : 'Aucune table dans cette zone'}
             </p>
             {tables.length === 0 && (
               <button
                 type="button"
                 onClick={openAdd}
-                className="mt-2 min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-2 hover:bg-[#047857]"
+                className="h-8 px-3.5 rounded-full bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1"
               >
-                <Plus className="w-4 h-4" />
-                <span>Ajouter ma première place</span>
+                <Plus className="w-3.5 h-3.5" />
+                <span>Ajouter une table</span>
               </button>
             )}
           </div>
-        </div>
-      ) : (
-        <div
-          className={`print-area qr-grid grid gap-5 ${
-            printOnlyId
-              ? 'grid-cols-1 max-w-sm mx-auto'
-              : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
-          }`}
-        >
-          {visibleTiles.map((tile) => {
-            const hiddenForPrint = printOnlyId !== null && printOnlyId !== tile.id;
-            const isHighlighted = highlightId === tile.id;
-            const isConfirming = confirmDeleteId === tile.id;
+        )}
+      </div>
 
-            return (
-              <div
-                key={tile.id}
-                className={`bg-white rounded-3xl p-6 flex flex-col items-center text-center justify-between gap-4 transition-all break-inside-avoid ${
-                  isHighlighted
-                    ? 'border-2 border-[#059669] ring-4 ring-[#059669]/15 shadow-lg'
-                    : 'border-2 border-[#E2E8F0] shadow-[0_4px_20px_-6px_rgba(15,23,42,0.06)]'
-                } ${hiddenForPrint ? 'no-print' : ''}`}
-              >
-                <div>
-                  <p className="text-xs font-semibold tracking-wider uppercase text-[#059669]">
-                    {restaurantName}
-                  </p>
-                  <h3 className="font-display text-3xl font-semibold text-[#1E293B] mt-1">
-                    {tile.title}
-                  </h3>
-                  <p className="text-xs text-[#64748B] mt-0.5 flex items-center justify-center gap-1">
-                    <span>{tile.subtitle}</span>
-                    <Users className="w-3 h-3 inline text-[#059669]" />
-                  </p>
-                </div>
-
-                <div className="p-3 bg-[#F4F7F5] rounded-2xl border border-[#E2E8F0]">
-                  <img
-                    src={tile.dataUrl}
-                    alt={`QR ${tile.title}`}
-                    className="w-44 h-44 object-contain rounded-lg"
-                  />
-                </div>
-
-                <p className="text-xs font-semibold text-[#065F46]">
-                  Scannez pour voir le menu et commander
-                </p>
-                <a
-                  href={tile.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="no-print text-[10px] font-mono text-[#64748B] hover:text-[#059669] truncate max-w-full underline decoration-[#CBD5E1]"
-                  title={tile.url}
-                >
-                  {tile.url.replace(/^https?:\/\//i, '')}
-                </a>
-
-                {/* Non-printable management controls */}
-                <div className="no-print w-full space-y-2 pt-2 border-t border-[#F1F5F9]">
-                  <div className="flex items-center gap-2 w-full">
-                    <button
-                      type="button"
-                      onClick={() => printOne(tile.id)}
-                      className="flex-1 min-h-[38px] px-3 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-[#047857]"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Imprimer</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenGuestMenu(tile.table)}
-                      className="min-h-[38px] w-10 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669] hover:text-[#065F46]"
-                      title="Tester le menu de cette place"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyLink(tile)}
-                      className="min-h-[38px] w-10 rounded-full border border-[#E2E8F0] bg-white text-[#475569] flex items-center justify-center hover:border-[#059669]"
-                      title="Copier le lien QR"
-                    >
-                      {copiedId === tile.id ? (
-                        <Check className="w-3.5 h-3.5 text-[#059669]" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-
-                  {isConfirming ? (
-                    <div className="flex items-center gap-2 w-full">
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(tile.table)}
-                        className="flex-1 min-h-[36px] rounded-full bg-[#DC2626] text-white text-xs font-semibold hover:bg-[#B91C1C]"
-                      >
-                        Confirmer
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="flex-1 min-h-[36px] rounded-full border border-[#CBD5E1] bg-white text-[#475569] text-xs font-semibold"
-                      >
-                        Annuler
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 w-full">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(tile.table)}
-                        className="flex-1 min-h-[36px] px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium text-[#1E293B] hover:border-[#059669] hover:text-[#065F46] flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Modifier</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(tile.id)}
-                        className="min-h-[36px] px-3 rounded-full border border-[#FECACA] bg-[#FEF2F2] text-xs font-medium text-[#DC2626] hover:bg-[#FEE2E2] flex items-center justify-center gap-1.5 transition-colors"
-                        aria-label="Supprimer la place"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Supprimer</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Add / Edit Place Modal */}
       {editorOpen && (
         <div
-          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 backdrop-blur-xs p-4"
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 backdrop-blur-xs p-3"
           role="dialog"
           aria-modal="true"
         >
           <form
             onSubmit={handleSubmit}
-            className="w-full max-w-md bg-white rounded-3xl border border-[#E2E8F0] shadow-2xl overflow-hidden"
+            className="w-full max-w-sm bg-white rounded-2xl border border-[#E2E8F0] shadow-xl overflow-hidden"
           >
-            <div className="px-6 py-4 border-b border-[#F1F5F9] flex items-center justify-between">
-              <h3 className="font-display text-2xl font-semibold text-[#1E293B]">
-                {editing ? 'Modifier la place' : 'Nouvelle place'}
+            <div className="px-3 py-2.5 border-b border-[#F1F5F9] flex items-center justify-between">
+              <h3 className="font-display text-lg font-semibold text-[#1E293B]">
+                {editing ? 'Modifier' : 'Nouvelle place'}
               </h3>
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
-                className="w-8 h-8 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                className="w-7 h-7 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-4">
-              <div className="grid grid-cols-3 gap-3">
+            <div className="p-3 space-y-2.5">
+              <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="block text-xs font-medium text-[#475569] mb-1">
-                    Numéro
-                  </label>
+                  <label className="block text-[11px] font-medium text-[#475569] mb-1">N°</label>
                   <input
                     type="number"
                     min={1}
@@ -756,46 +892,38 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
                     required
                     value={number}
                     onChange={(e) => setNumber(e.target.value)}
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#CBD5E1] text-sm font-mono tabular-nums"
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] text-xs font-mono tabular-nums"
                   />
                 </div>
                 <div className="col-span-2">
-                  <label className="block text-xs font-medium text-[#475569] mb-1">
-                    Nom de la place
-                  </label>
+                  <label className="block text-[11px] font-medium text-[#475569] mb-1">Nom</label>
                   <input
                     type="text"
                     required
                     maxLength={40}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="Ex : Table 1, Terrasse A"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl border border-[#CBD5E1] text-sm"
+                    placeholder="Table 1"
+                    className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-medium text-[#475569] mb-1">
-                    Zone
-                  </label>
+                  <label className="block text-[11px] font-medium text-[#475569] mb-1">Zone</label>
                   <select
                     value={zone}
                     onChange={(e) => setZone(e.target.value as TableZone)}
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#CBD5E1] bg-white text-sm"
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs"
                   >
                     {ZONES.map((z) => (
-                      <option key={z} value={z}>
-                        {z}
-                      </option>
+                      <option key={z} value={z}>{z}</option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#475569] mb-1">
-                    Places assises
-                  </label>
+                  <label className="block text-[11px] font-medium text-[#475569] mb-1">Places</label>
                   <input
                     type="number"
                     min={1}
@@ -803,42 +931,32 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
                     required
                     value={seats}
                     onChange={(e) => setSeats(e.target.value)}
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-[#CBD5E1] text-sm font-mono tabular-nums"
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] text-xs font-mono tabular-nums"
                   />
                 </div>
               </div>
 
-              {!editing && (
-                <p className="text-xs text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl px-3 py-2">
-                  Un code QR unique prêt à imprimer sera créé automatiquement pour cette place.
-                </p>
-              )}
-
               {error && (
-                <p className="text-xs text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 rounded-xl">
+                <p className="text-[11px] text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-2.5 py-1.5 rounded-lg">
                   {error}
                 </p>
               )}
             </div>
 
-            <div className="px-6 py-4 bg-[#F8FAFC] border-t border-[#E2E8F0] flex justify-end gap-2">
+            <div className="px-3 py-2.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex justify-end gap-1.5">
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
-                className="min-h-[42px] px-4 rounded-full border border-[#CBD5E1] bg-white text-sm font-medium text-[#475569]"
+                className="h-9 px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium text-[#475569]"
               >
                 Annuler
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] disabled:opacity-60"
+                className="h-9 px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-60"
               >
-                {saving
-                  ? 'Création...'
-                  : editing
-                    ? 'Enregistrer'
-                    : 'Créer & générer QR'}
+                {saving ? '…' : editing ? 'Enregistrer' : 'Créer QR'}
               </button>
             </div>
           </form>

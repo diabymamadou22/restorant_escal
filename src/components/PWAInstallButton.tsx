@@ -15,8 +15,8 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
       <button
         type="button"
         onClick={install}
-        className={`min-h-[38px] flex items-center justify-center gap-2 rounded-full border border-[#D1FAE5] bg-[#ECFDF5] text-[#065F46] text-xs font-semibold hover:bg-[#D1FAE5] transition-colors whitespace-nowrap shrink-0 ${
-          compact ? 'px-3.5 py-1.5' : 'w-full px-4 py-2'
+        className={`flex items-center justify-center gap-1 rounded-full border border-[#D1FAE5] bg-[#ECFDF5] text-[#065F46] text-xs font-semibold hover:bg-[#D1FAE5] transition-colors whitespace-nowrap shrink-0 ${
+          compact ? 'h-8 px-2.5' : 'w-full h-9 px-3'
         }`}
       >
         <Download className="w-3.5 h-3.5 shrink-0" />
@@ -31,8 +31,8 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className={`min-h-[38px] flex items-center justify-center gap-2 rounded-full border border-[#D1FAE5] bg-[#ECFDF5] text-[#065F46] text-xs font-semibold hover:bg-[#D1FAE5] transition-colors whitespace-nowrap shrink-0 ${
-            compact ? 'px-3.5 py-1.5' : 'w-full px-4 py-2'
+          className={`flex items-center justify-center gap-1 rounded-full border border-[#D1FAE5] bg-[#ECFDF5] text-[#065F46] text-xs font-semibold hover:bg-[#D1FAE5] transition-colors whitespace-nowrap shrink-0 ${
+            compact ? 'h-8 px-2.5' : 'w-full h-9 px-3'
           }`}
         >
           <Share className="w-3.5 h-3.5 shrink-0" />

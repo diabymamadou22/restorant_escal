@@ -4,6 +4,7 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  Download,
   FileBarChart2,
   KeyRound,
   Loader2,
@@ -19,14 +20,21 @@ import {
   ShoppingBag,
   Store,
   Trash2,
+  UserCheck,
+  UserPlus,
+  Users,
+  UserX,
   Utensils,
+  Wallet,
 } from 'lucide-react';
 import type {
   AccessRole,
   AdminTab,
   BaseMenuCategory,
+  CashierAccount,
   CurrencyCode,
   DiningTable,
+  Expense,
   Invoice,
   MenuItem,
   Order,
@@ -34,24 +42,22 @@ import type {
   PaidMethod,
   RestaurantSettings,
 } from '../types';
+import { formatMoney, formatPriceInput, formatTime, PAYMENT_LABELS } from '../lib/constants';
+import { toDateOrNull } from '../lib/firebase';
+import type { CategoryItem } from '../lib/categories';
+import { DEFAULT_CASHIER_PIN, hashPasscode, setRolePasscode } from '../lib/passcodes';
 import {
-  formatMoney,
-  formatTime,
-  PAYMENT_LABELS,
-} from '../lib/constants';
-import { getDishDisplayCategory, type CategoryItem } from '../lib/categories';
-import {
-  DEFAULT_CASHIER_PIN,
-  isUsingDefaultPin,
-  setRolePasscode,
-} from '../lib/passcodes';
+  downloadSalesCsv,
+  filterInvoicesByPeriod,
+  type ExportPeriod,
+} from '../lib/csv';
 import { CategoriesManager } from './CategoriesManager';
 import { CounterSaleModal } from './CounterSaleModal';
 import { DishEditorModal, type DishFormPayload } from './DishEditorModal';
 import { DishImage } from './DishImage';
 import { QrCodeHub, type TableFormPayload } from './QrCodeHub';
 import { RapportZModal } from './RapportZModal';
-import { SalesAnalyticsChart } from './SalesAnalyticsChart';
+import { ExpensesView, type ExpenseFormPayload } from './ExpensesView';
 
 interface AdminDashboardViewProps {
   tab: AdminTab;
@@ -59,27 +65,22 @@ interface AdminDashboardViewProps {
   tables: DiningTable[];
   menuItems: MenuItem[];
   categories: CategoryItem[];
-  dishCategoryLabels: Record<string, string>;
   orders: Order[];
   invoices: Invoice[];
+  expenses: Expense[];
   settings: RestaurantSettings;
   onOpenGuestMenu: (table?: DiningTable) => void;
-  onAdjustStock: (item: MenuItem, delta: number, reason: string) => Promise<void>;
+  onAdjustStock: (item: MenuItem, delta: number) => Promise<void>;
   onToggleItemAvailable: (item: MenuItem) => Promise<void>;
-  onSaveMenuItem: (
-    payload: DishFormPayload
-  ) => Promise<{ localImageOnly?: boolean; categoryFallback?: boolean }>;
-  onDeleteMenuItem: (item: MenuItem) => Promise<{ archivedOnly?: boolean }>;
+  onSaveMenuItem: (payload: DishFormPayload) => Promise<void>;
+  onDeleteMenuItem: (item: MenuItem) => Promise<void>;
   onAddCategory: (cat: CategoryItem) => void;
-  onRenameCategory: (
-    cat: CategoryItem,
-    newLabel: string,
-    newBase: BaseMenuCategory
-  ) => void;
+  onRenameCategory: (cat: CategoryItem, newLabel: string, newBase: BaseMenuCategory) => void;
   onDeleteCategory: (cat: CategoryItem) => void;
   onSaveTable: (payload: TableFormPayload) => Promise<string>;
-  onDeleteTable: (table: DiningTable) => Promise<{ hiddenLocally?: boolean }>;
+  onDeleteTable: (table: DiningTable) => Promise<void>;
   onUpdateSettings: (patch: Partial<RestaurantSettings>) => Promise<void>;
+  onAcceptOrder: (order: Order) => Promise<void>;
   onMarkDeliveredAndPaid: (
     order: Order,
     table: DiningTable | undefined,
@@ -92,25 +93,28 @@ interface AdminDashboardViewProps {
     paymentMethod: PaidMethod;
   }) => Promise<{ invoice: Invoice; order: Order } | null>;
   onCancelOrder: (order: Order) => Promise<void>;
+  onDeleteInvoice: (invoice: Invoice) => Promise<void>;
+  onClearSalesHistory: () => Promise<number>;
+  onSaveExpense: (payload: ExpenseFormPayload) => Promise<void>;
+  onDeleteExpense: (expense: Expense) => Promise<void>;
   onSyncPins?: (role: AccessRole, newPin: string) => Promise<boolean>;
-  cloudConfigSynced?: boolean;
+  cashiers: CashierAccount[];
+  onAddCashier: (name: string, pin: string) => Promise<{ ok: boolean; synced?: boolean; error?: string }>;
+  onUpdateCashier: (
+    id: string,
+    patch: { name?: string; pin?: string; active?: boolean }
+  ) => Promise<{ ok: boolean; synced?: boolean; error?: string }>;
+  onDeleteCashier: (id: string) => Promise<{ ok: boolean; synced?: boolean; error?: string }>;
   onViewReceipt: (invoice: Invoice, order?: Order) => void;
 }
 
-const ADMIN_TABS: Array<{ id: AdminTab; label: string; icon: React.ReactNode }> = [
-  { id: 'orders', label: 'Commandes', icon: <Receipt className="w-4 h-4" /> },
-  { id: 'places', label: 'Places & QR', icon: <QrCode className="w-4 h-4" /> },
-  { id: 'inventory', label: 'Plats & Catégories', icon: <ShoppingBag className="w-4 h-4" /> },
-  { id: 'settings', label: 'Paramètres', icon: <SettingsIcon className="w-4 h-4" /> },
+const ADMIN_TABS: Array<{ id: AdminTab; label: string; shortLabel: string; icon: React.ReactNode }> = [
+  { id: 'orders', label: 'Commandes', shortLabel: 'Ventes', icon: <Receipt className="w-4 h-4" /> },
+  { id: 'expenses', label: 'Dépenses', shortLabel: 'Dépenses', icon: <Wallet className="w-4 h-4" /> },
+  { id: 'places', label: 'Places & QR', shortLabel: 'QR', icon: <QrCode className="w-4 h-4" /> },
+  { id: 'inventory', label: 'Plats', shortLabel: 'Plats', icon: <ShoppingBag className="w-4 h-4" /> },
+  { id: 'settings', label: 'Paramètres', shortLabel: 'Réglages', icon: <SettingsIcon className="w-4 h-4" /> },
 ];
-
-function toDate(value: unknown): Date | null {
-  if (!value) return null;
-  if (value instanceof Date) return value;
-  const maybe = value as { toDate?: () => Date };
-  if (typeof maybe.toDate === 'function') return maybe.toDate();
-  return null;
-}
 
 function isSameDay(a: Date, b: Date): boolean {
   return (
@@ -126,9 +130,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   tables,
   menuItems,
   categories,
-  dishCategoryLabels,
   orders,
   invoices,
+  expenses,
   settings,
   onOpenGuestMenu,
   onAdjustStock,
@@ -141,25 +145,35 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onSaveTable,
   onDeleteTable,
   onUpdateSettings,
+  onAcceptOrder,
   onMarkDeliveredAndPaid,
   onDirectCounterSale,
   onCancelOrder,
+  onDeleteInvoice,
+  onClearSalesHistory,
+  onSaveExpense,
+  onDeleteExpense,
   onSyncPins,
-  cloudConfigSynced = false,
+  cashiers,
+  onAddCashier,
+  onUpdateCashier,
+  onDeleteCashier,
   onViewReceipt,
 }) => {
   const currency = settings.currency || 'XOF';
 
-  // Commandes state
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [confirmDeleteInvId, setConfirmDeleteInvId] = useState<string | null>(null);
+  const [deletingInvId, setDeletingInvId] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
   const [counterModalOpen, setCounterModalOpen] = useState(false);
   const [rapportZOpen, setRapportZOpen] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<'all' | 'table' | 'counter'>('all');
 
-  // Plats & Catégories state
   const [dishFilter, setDishFilter] = useState<'active' | 'archived' | 'all'>('active');
   const [dishSearch, setDishSearch] = useState('');
   const [editorOpen, setEditorOpen] = useState(false);
@@ -171,7 +185,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [quickCategory, setQuickCategory] = useState('');
   const [quickSaving, setQuickSaving] = useState(false);
 
-  // Paramètres form state
   const [restName, setRestName] = useState(settings.restaurantName);
   const [restCurrency, setRestCurrency] = useState<CurrencyCode>(settings.currency || 'XOF');
   const [restTax, setRestTax] = useState(String(settings.taxRate ?? 0));
@@ -196,19 +209,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     savingSettings,
   ]);
 
-  // PIN updater state
   const [adminPinInput, setAdminPinInput] = useState('');
-  const [cashierPinInput, setCashierPinInput] = useState('');
-  const [pinFeedback, setPinFeedback] = useState<Record<AccessRole, { type: 'ok' | 'err'; text: string } | null>>({
-    admin: null,
-    cashier: null,
-  });
-  const [cashierIsDefault, setCashierIsDefault] = useState(() => isUsingDefaultPin('cashier'));
+  const [adminPinFeedback, setAdminPinFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const paidOrderIds = useMemo(
-    () => new Set(invoices.map((inv) => inv.orderId)),
-    [invoices]
-  );
+  const [newCashierName, setNewCashierName] = useState('');
+  const [newCashierPin, setNewCashierPin] = useState('');
+  const [addingCashier, setAddingCashier] = useState(false);
+  const [editingCashierId, setEditingCashierId] = useState<string | null>(null);
+  const [editCashierName, setEditCashierName] = useState('');
+  const [editCashierPin, setEditCashierPin] = useState('');
+  const [savingCashierId, setSavingCashierId] = useState<string | null>(null);
+  const [confirmDeleteCashierId, setConfirmDeleteCashierId] = useState<string | null>(null);
+  const [cashierFeedback, setCashierFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [exportPeriod, setExportPeriod] = useState<ExportPeriod>('all');
+  const [exportFeedback, setExportFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const paidOrderIds = useMemo(() => new Set(invoices.map((inv) => inv.orderId)), [invoices]);
 
   const pendingOrders = useMemo(
     () =>
@@ -218,11 +234,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             ['new', 'preparing', 'ready', 'served'].includes(o.status) &&
             !paidOrderIds.has(o.id)
         )
-        .sort((a, b) => {
-          const ta = toDate(a.createdAt)?.getTime() || 0;
-          const tb = toDate(b.createdAt)?.getTime() || 0;
-          return ta - tb;
-        }),
+        .sort((a, b) => (toDateOrNull(a.createdAt)?.getTime() || 0) - (toDateOrNull(b.createdAt)?.getTime() || 0)),
     [orders, paidOrderIds]
   );
 
@@ -239,7 +251,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     let allTimeTotal = 0;
     invoices.forEach((inv) => {
       allTimeTotal += inv.total || 0;
-      const d = toDate(inv.issuedAt);
+      const d = toDateOrNull(inv.issuedAt);
       if (d && isSameDay(d, now)) {
         if (inv.source === 'table') todayTable += inv.total || 0;
         else todayCounter += inv.total || 0;
@@ -265,6 +277,38 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     [invoices, historyFilter]
   );
 
+  const filteredInvoicesTotal = useMemo(
+    () => filteredInvoices.reduce((sum, inv) => sum + (inv.total || 0), 0),
+    [filteredInvoices]
+  );
+
+  const exportInvoicesPreview = useMemo(() => {
+    const list = filterInvoicesByPeriod(invoices, exportPeriod);
+    return {
+      count: list.length,
+      total: list.reduce((sum, inv) => sum + (inv.total || 0), 0),
+    };
+  }, [invoices, exportPeriod]);
+
+  const handleExportCsv = () => {
+    setExportFeedback(null);
+    const count = downloadSalesCsv({
+      invoices,
+      ordersById,
+      restaurantName: settings.restaurantName,
+      currency,
+      period: exportPeriod,
+    });
+    if (count === 0) {
+      setExportFeedback({ type: 'err', text: 'Aucune vente à exporter pour cette période.' });
+    } else {
+      setExportFeedback({
+        type: 'ok',
+        text: `${count} vente${count > 1 ? 's' : ''} exportée${count > 1 ? 's' : ''} en CSV.`,
+      });
+    }
+  };
+
   const filteredDishes = useMemo(() => {
     const q = dishSearch.trim().toLowerCase();
     return menuItems
@@ -272,35 +316,46 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         if (dishFilter === 'active' && !item.available) return false;
         if (dishFilter === 'archived' && item.available) return false;
         if (!q) return true;
-        const cat = getDishDisplayCategory(item, dishCategoryLabels).toLowerCase();
-        return item.name.toLowerCase().includes(q) || cat.includes(q);
+        return (
+          item.name.toLowerCase().includes(q) ||
+          (item.category || '').toLowerCase().includes(q)
+        );
       })
       .sort((a, b) => a.name.localeCompare(b.name, 'fr'));
-  }, [menuItems, dishFilter, dishSearch, dishCategoryLabels]);
+  }, [menuItems, dishFilter, dishSearch]);
+
+  const handleAccept = async (order: Order) => {
+    if (busyKey) return;
+    setOrderNotice(null);
+    setBusyKey(`${order.id}:accept`);
+    try {
+      await onAcceptOrder(order);
+      setOrderNotice({ type: 'ok', text: `${order.orderNumber} acceptée.` });
+    } catch (err) {
+      setOrderNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible d'accepter.",
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleValidateOrder = async (order: Order, method: PaidMethod) => {
     if (busyKey) return;
     setOrderNotice(null);
     setBusyKey(`${order.id}:${method}`);
     try {
-      const matchedTable = order.tableId
-        ? tables.find((t) => t.id === order.tableId)
-        : undefined;
+      const matchedTable = order.tableId ? tables.find((t) => t.id === order.tableId) : undefined;
       const invoice = await onMarkDeliveredAndPaid(order, matchedTable, method);
       if (invoice) {
-        setOrderNotice({
-          type: 'ok',
-          text: `Commande ${order.orderNumber} validée et déplacée dans l’historique.`,
-        });
+        setOrderNotice({ type: 'ok', text: `${order.orderNumber} encaissée.` });
         onViewReceipt(invoice, { ...order, status: 'paid', paymentMethod: method });
       }
     } catch (err) {
       setOrderNotice({
         type: 'err',
-        text:
-          err instanceof Error
-            ? err.message
-            : "Impossible de valider le paiement de cette commande.",
+        text: err instanceof Error ? err.message : 'Erreur d’encaissement.',
       });
     } finally {
       setBusyKey(null);
@@ -314,58 +369,83 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     try {
       await onCancelOrder(order);
       setConfirmCancelId(null);
-      setOrderNotice({
-        type: 'ok',
-        text: `Commande ${order.orderNumber} annulée · stock remis à jour.`,
-      });
+      setOrderNotice({ type: 'ok', text: `${order.orderNumber} annulée.` });
     } catch (err) {
       setOrderNotice({
         type: 'err',
-        text:
-          err instanceof Error
-            ? err.message
-            : "Impossible d'annuler cette commande.",
+        text: err instanceof Error ? err.message : "Impossible d'annuler.",
       });
     } finally {
       setCancellingId(null);
     }
   };
 
-  const handleDishSave = async (payload: DishFormPayload) => {
-    const res = await onSaveMenuItem(payload);
-    setEditorOpen(false);
-    setEditingDish(null);
-    if (res.localImageOnly || res.categoryFallback) {
-      const notes: string[] = [];
-      if (res.localImageOnly) notes.push('photo enregistrée localement sur cet appareil');
-      if (res.categoryFallback) notes.push('catégorie associée sur cet appareil');
-      setDishNotice(`Plat enregistré (${notes.join(', ')}).`);
-    } else {
-      setDishNotice('Plat enregistré.');
+  const handleDeleteInvoiceConfirm = async (inv: Invoice) => {
+    if (deletingInvId) return;
+    setOrderNotice(null);
+    setDeletingInvId(inv.id);
+    try {
+      await onDeleteInvoice(inv);
+      setConfirmDeleteInvId(null);
+      setOrderNotice({ type: 'ok', text: `Vente ${inv.invoiceNumber} supprimée.` });
+    } catch (err) {
+      setOrderNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Impossible de supprimer la vente.',
+      });
+    } finally {
+      setDeletingInvId(null);
     }
   };
 
+  const handleClearHistoryConfirm = async () => {
+    if (clearingAll) return;
+    setOrderNotice(null);
+    setClearingAll(true);
+    try {
+      const removed = await onClearSalesHistory();
+      setConfirmClearAll(false);
+      setOrderNotice({
+        type: 'ok',
+        text: removed > 0 ? `Historique vidé (${removed} ventes).` : 'Historique déjà vide.',
+      });
+    } catch (err) {
+      setOrderNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Impossible de vider l'historique.",
+      });
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
+  const handleDishSave = async (payload: DishFormPayload) => {
+    await onSaveMenuItem(payload);
+    setEditorOpen(false);
+    setEditingDish(null);
+    setDishNotice('Plat enregistré.');
+  };
+
   const handleDishDelete = async (item: MenuItem) => {
-    const res = await onDeleteMenuItem(item);
+    await onDeleteMenuItem(item);
     setConfirmDeleteDishId(null);
-    setDishNotice(
-      res.archivedOnly
-        ? `« ${item.name} » a été archivé (masqué du menu client).`
-        : `« ${item.name} » a été supprimé.`
-    );
+    setDishNotice(`« ${item.name} » supprimé.`);
   };
 
   const handleQuickAddDish = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = quickName.trim();
-    const parsedPrice = Number(quickPrice.replace(/\s+/g, '').replace(',', '.'));
-    if (!cleanName || !Number.isFinite(parsedPrice) || parsedPrice < 0) return;
-    const chosenCat = quickCategory || categories[0]?.label || 'Plats';
+    const parsedPrice = Number(quickPrice.replace(/[\s\u00A0\u202F]+/g, '').replace(',', '.'));
+    if (!cleanName || !Number.isFinite(parsedPrice) || parsedPrice < 0 || parsedPrice > 10000000) return;
+    const validQuickCat =
+      quickCategory && categories.some((c) => c.label === quickCategory)
+        ? quickCategory
+        : categories[0]?.label || 'Plats';
     setQuickSaving(true);
     try {
       await onSaveMenuItem({
         name: cleanName.slice(0, 80),
-        category: chosenCat,
+        category: validQuickCat,
         price: currency === 'XOF' ? Math.round(parsedPrice) : Number(parsedPrice.toFixed(2)),
         stock: 99,
         lowStockThreshold: 5,
@@ -376,11 +456,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       });
       setQuickName('');
       setQuickPrice('');
-      setDishNotice(`« ${cleanName} » ajouté à la carte !`);
+      setDishNotice(`« ${cleanName} » ajouté.`);
     } catch (err) {
-      setDishNotice(
-        err instanceof Error ? err.message : "Impossible d'ajouter ce plat."
-      );
+      setDishNotice(err instanceof Error ? err.message : "Erreur d'ajout.");
     } finally {
       setQuickSaving(false);
     }
@@ -390,12 +468,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     e.preventDefault();
     const cleanName = restName.trim();
     if (!cleanName) {
-      setSettingsMsg({ type: 'err', text: 'Indiquez le nom du restaurant.' });
+      setSettingsMsg({ type: 'err', text: 'Nom requis.' });
       return;
     }
-    const parsedTax = Number(restTax);
-    if (Number.isNaN(parsedTax) || parsedTax < 0 || parsedTax > 50) {
-      setSettingsMsg({ type: 'err', text: 'La TVA doit être comprise entre 0 et 50 %.' });
+    const parsedTax = Number(restTax.trim().replace(',', '.'));
+    if (!Number.isFinite(parsedTax) || parsedTax < 0 || parsedTax > 50) {
+      setSettingsMsg({ type: 'err', text: 'TVA : 0 à 50 %.' });
       return;
     }
     setSavingSettings(true);
@@ -408,250 +486,316 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         address: restAddress.trim().slice(0, 120),
         wifiName: restWifi.trim().slice(0, 60),
       });
-      setSettingsMsg({ type: 'ok', text: 'Paramètres enregistrés.' });
+      setSettingsMsg({ type: 'ok', text: 'Enregistré.' });
     } catch (err) {
       setSettingsMsg({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Erreur lors de la sauvegarde.',
+        text: err instanceof Error ? err.message : 'Erreur de sauvegarde.',
       });
     } finally {
       setSavingSettings(false);
     }
   };
 
-  const handleUpdatePin = async (role: AccessRole, value: string) => {
+  const handleUpdateAdminPin = async (value: string) => {
     const clean = value.trim();
     if (!/^\d{5}$/.test(clean)) {
-      setPinFeedback((prev) => ({
-        ...prev,
-        [role]: { type: 'err', text: 'Le code doit contenir exactement 5 chiffres.' },
-      }));
+      setAdminPinFeedback({ type: 'err', text: '5 chiffres requis.' });
+      return;
+    }
+    const digest = hashPasscode(clean);
+    if (cashiers.some((c) => c.pinHash.toLowerCase() === digest)) {
+      setAdminPinFeedback({ type: 'err', text: 'Ce PIN est déjà utilisé par un caissier.' });
       return;
     }
     try {
-      setRolePasscode(role, clean);
-      const synced = onSyncPins ? await onSyncPins(role, clean) : false;
-      if (role === 'admin') setAdminPinInput('');
-      if (role === 'cashier') {
-        setCashierPinInput('');
-        setCashierIsDefault(false);
-      }
-      setPinFeedback((prev) => ({
-        ...prev,
-        [role]: {
-          type: 'ok',
-          text: synced
-            ? 'Code PIN mis à jour et synchronisé sur tous vos appareils.'
-            : 'Code PIN mis à jour sur cet appareil.',
-        },
-      }));
+      setRolePasscode('admin', clean);
+      const synced = onSyncPins ? await onSyncPins('admin', clean) : false;
+      setAdminPinInput('');
+      setAdminPinFeedback({
+        type: 'ok',
+        text: synced ? 'PIN synchronisé sur tous vos appareils.' : 'PIN mis à jour localement.',
+      });
     } catch (err) {
-      setPinFeedback((prev) => ({
-        ...prev,
-        [role]: {
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Erreur lors du changement de code.',
-        },
-      }));
+      setAdminPinFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erreur.',
+      });
+    }
+  };
+
+  const handleAddCashierSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (addingCashier) return;
+    setCashierFeedback(null);
+    setAddingCashier(true);
+    try {
+      const res = await onAddCashier(newCashierName, newCashierPin);
+      if (!res.ok) {
+        setCashierFeedback({ type: 'err', text: res.error || "Impossible d'ajouter ce caissier." });
+      } else {
+        setNewCashierName('');
+        setNewCashierPin('');
+        setCashierFeedback({
+          type: 'ok',
+          text: res.synced
+            ? 'Caissier ajouté et synchronisé.'
+            : 'Caissier ajouté localement (sync auto).',
+        });
+      }
+    } finally {
+      setAddingCashier(false);
+    }
+  };
+
+  const startEditCashier = (c: CashierAccount) => {
+    setCashierFeedback(null);
+    setConfirmDeleteCashierId(null);
+    setEditingCashierId(c.id);
+    setEditCashierName(c.name);
+    setEditCashierPin('');
+  };
+
+  const handleSaveCashierEdit = async (id: string) => {
+    if (savingCashierId) return;
+    setCashierFeedback(null);
+    setSavingCashierId(id);
+    try {
+      const res = await onUpdateCashier(id, {
+        name: editCashierName,
+        pin: editCashierPin,
+      });
+      if (!res.ok) {
+        setCashierFeedback({ type: 'err', text: res.error || 'Modification impossible.' });
+      } else {
+        setEditingCashierId(null);
+        setEditCashierName('');
+        setEditCashierPin('');
+        setCashierFeedback({
+          type: 'ok',
+          text: res.synced ? 'Caissier modifié et synchronisé.' : 'Modification enregistrée localement.',
+        });
+      }
+    } finally {
+      setSavingCashierId(null);
+    }
+  };
+
+  const handleToggleCashierActive = async (c: CashierAccount) => {
+    if (savingCashierId) return;
+    setCashierFeedback(null);
+    setSavingCashierId(c.id);
+    try {
+      const res = await onUpdateCashier(c.id, { active: !c.active });
+      if (!res.ok) {
+        setCashierFeedback({ type: 'err', text: res.error || 'Erreur de mise à jour.' });
+      } else {
+        setCashierFeedback({
+          type: 'ok',
+          text: !c.active ? `${c.name} activé.` : `${c.name} désactivé.`,
+        });
+      }
+    } finally {
+      setSavingCashierId(null);
+    }
+  };
+
+  const handleConfirmDeleteCashier = async (c: CashierAccount) => {
+    if (savingCashierId) return;
+    setCashierFeedback(null);
+    setSavingCashierId(c.id);
+    try {
+      const res = await onDeleteCashier(c.id);
+      setConfirmDeleteCashierId(null);
+      if (editingCashierId === c.id) setEditingCashierId(null);
+      if (!res.ok) {
+        setCashierFeedback({ type: 'err', text: res.error || 'Suppression impossible.' });
+      } else {
+        setCashierFeedback({ type: 'ok', text: `${c.name} supprimé.` });
+      }
+    } finally {
+      setSavingCashierId(null);
     }
   };
 
   return (
-    <div className="space-y-6">
-      {/* Admin header & 5-tab bar */}
-      <div className="space-y-4">
-        <div>
-          <h1 className="font-display text-3xl font-semibold text-[#1E293B]">
-            Administration
-          </h1>
-          <p className="text-sm text-[#64748B] mt-0.5">
-            Gérez vos commandes, vos plats, vos tables, vos codes QR et vos paramètres.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          {ADMIN_TABS.map((t) => {
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => onTabChange(t.id)}
-                className={`min-h-[42px] px-4 rounded-full text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-all ${
-                  active
-                    ? 'bg-[#059669] text-white shadow-sm'
-                    : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669] hover:text-[#065F46]'
-                }`}
-              >
-                {t.icon}
-                <span>{t.label}</span>
-                {t.id === 'orders' && pendingOrders.length > 0 && (
-                  <span
-                    className={`font-mono tabular-nums px-1.5 py-0.5 rounded-full text-[11px] ${
-                      active ? 'bg-white/20 text-white' : 'bg-[#ECFDF5] text-[#059669]'
-                    }`}
-                  >
-                    {pendingOrders.length}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+    <div className="space-y-2.5">
+      {/* Desktop/tablet 4-tab bar */}
+      <div className="hidden md:flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+        {ADMIN_TABS.map((t) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => onTabChange(t.id)}
+              className={`h-9 px-3.5 rounded-full text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                active
+                  ? 'bg-[#059669] text-white'
+                  : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
+              }`}
+            >
+              {t.icon}
+              <span>{t.label}</span>
+              {t.id === 'orders' && pendingOrders.length > 0 && (
+                <span
+                  className={`font-mono tabular-nums px-1.5 rounded-full text-[10px] ${
+                    active ? 'bg-white/25 text-white' : 'bg-[#ECFDF5] text-[#059669]'
+                  }`}
+                >
+                  {pendingOrders.length}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {/* TAB 1: COMMANDES & CAISSE */}
       {tab === 'orders' && (
-        <div className="space-y-6">
-          {/* Action header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs text-[#64748B]">
-              Les commandes <strong className="text-[#065F46]">Tables (QR)</strong> attendent votre validation ; les ventes <strong className="text-[#92400E]">Comptoir</strong> sont encaissées directement.
-            </p>
-            <div className="flex items-center gap-2 flex-wrap shrink-0">
-              <button
-                type="button"
-                onClick={() => setRapportZOpen(true)}
-                className="min-h-[44px] px-4 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-sm font-semibold hover:border-[#059669] hover:text-[#065F46] transition-colors flex items-center justify-center gap-2"
-              >
-                <FileBarChart2 className="w-4 h-4 text-[#059669]" />
-                <span>Rapport Z</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCounterModalOpen(true)}
-                className="min-h-[44px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shadow-sm"
-              >
-                <Store className="w-4 h-4" />
-                <Plus className="w-4 h-4 -ml-1" />
-                <span>Vente directe · Comptoir</span>
-              </button>
-            </div>
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setRapportZOpen(true)}
+              className="h-10 sm:h-9 px-3.5 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-xs font-semibold hover:border-[#059669] flex items-center justify-center gap-1.5"
+            >
+              <FileBarChart2 className="w-4 h-4 text-[#059669]" />
+              <span>Rapport Z</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCounterModalOpen(true)}
+              className="h-10 sm:h-9 px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center justify-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Comptoir</span>
+            </button>
           </div>
 
-          {/* Separated Caisse KPI strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
-              <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
-                <QrCode className="w-3.5 h-3.5 text-[#059669]" />
-                Tables (QR) · jour
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-1.5">
+            <div className="bg-white border border-[#E2E8F0] rounded-xl px-2.5 py-2">
+              <p className="text-[11px] font-semibold text-[#64748B] flex items-center gap-1">
+                <QrCode className="w-3 h-3 text-[#059669]" />
+                Tables (jour)
               </p>
-              <p className="font-mono text-xl sm:text-2xl font-bold text-[#065F46] tabular-nums mt-1">
+              <p className="font-mono text-base font-bold text-[#065F46] tabular-nums">
                 {formatMoney(caisseStats.todayTable, currency)}
               </p>
             </div>
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
-              <p className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
-                <Store className="w-3.5 h-3.5 text-[#D97706]" />
-                Comptoir · jour
+            <div className="bg-white border border-[#E2E8F0] rounded-xl px-2.5 py-2">
+              <p className="text-[11px] font-semibold text-[#64748B] flex items-center gap-1">
+                <Store className="w-3 h-3 text-[#D97706]" />
+                Comptoir (jour)
               </p>
-              <p className="font-mono text-xl sm:text-2xl font-bold text-[#B45309] tabular-nums mt-1">
+              <p className="font-mono text-base font-bold text-[#B45309] tabular-nums">
                 {formatMoney(caisseStats.todayCounter, currency)}
               </p>
             </div>
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
-              <p className="text-xs font-semibold text-[#64748B]">Caisse du jour</p>
-              <p className="font-mono text-xl sm:text-2xl font-bold text-[#1E293B] tabular-nums mt-1">
+            <div className="bg-white border border-[#E2E8F0] rounded-xl px-2.5 py-2">
+              <p className="text-[11px] font-semibold text-[#64748B]">Total jour</p>
+              <p className="font-mono text-base font-bold text-[#1E293B] tabular-nums">
                 {formatMoney(caisseStats.todayTotal, currency)}
               </p>
             </div>
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-4">
-              <p className="text-xs font-semibold text-[#64748B]">
-                En attente QR ({pendingOrders.length})
+            <div className="bg-white border border-[#E2E8F0] rounded-xl px-2.5 py-2">
+              <p className="text-[11px] font-semibold text-[#64748B]">
+                En attente ({pendingOrders.length})
               </p>
-              <p className="font-mono text-xl sm:text-2xl font-bold text-[#D97706] tabular-nums mt-1">
+              <p className="font-mono text-base font-bold text-[#D97706] tabular-nums">
                 {formatMoney(caisseStats.pendingTotal, currency)}
               </p>
             </div>
           </div>
 
-          <SalesAnalyticsChart invoices={invoices} currency={currency} />
-
           {orderNotice && (
             <div
-              className={`text-xs font-medium px-4 py-3 rounded-2xl flex items-center justify-between gap-2 border ${
+              className={`text-xs font-medium px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 border ${
                 orderNotice.type === 'ok'
                   ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
                   : 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
               }`}
             >
               <span>{orderNotice.text}</span>
-              <button
-                type="button"
-                onClick={() => setOrderNotice(null)}
-                className="underline font-semibold shrink-0"
-              >
-                Fermer
+              <button type="button" onClick={() => setOrderNotice(null)} className="underline font-semibold">
+                OK
               </button>
             </div>
           )}
 
-          {/* Pending QR table orders */}
-          <section className="space-y-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-[#065F46] flex items-center gap-2">
-              <QrCode className="w-4 h-4" />
-              Commandes à table (QR) en attente · {pendingOrders.length}
+          <section className="space-y-1.5">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[#065F46] flex items-center gap-1.5">
+              <QrCode className="w-3.5 h-3.5" />
+              En attente · {pendingOrders.length}
             </h2>
 
             {pendingOrders.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-3xl p-8 text-center">
-                <p className="font-display text-lg font-semibold text-[#1E293B]">
-                  Aucune commande en attente
-                </p>
-                <p className="text-xs text-[#64748B] mt-1">
-                  Les commandes scannées depuis vos tables s’affichent ici en direct.
-                </p>
+              <div className="bg-white border border-[#E2E8F0] rounded-xl px-3 py-4 text-center text-xs text-[#64748B]">
+                Aucune commande en attente
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {pendingOrders.map((order) => {
-                  const created = toDate(order.createdAt);
+                  const created = toDateOrNull(order.createdAt);
                   const tableLabel = order.tableName || order.deliveryPlace || 'Comptoir';
                   const isOrderBusy = busyKey?.startsWith(`${order.id}:`) || false;
+
+                  const isNew = order.status === 'new';
 
                   return (
                     <div
                       key={order.id}
-                      className="bg-white border border-[#E2E8F0] rounded-3xl p-5 flex flex-col justify-between gap-4 shadow-sm"
+                      className={`bg-white rounded-2xl border p-2.5 flex flex-col justify-between gap-2 ${
+                        isNew ? 'border-[#F59E0B] ring-1 ring-[#F59E0B]/25' : 'border-[#E2E8F0]'
+                      }`}
                     >
-                      <div className="space-y-3">
+                      <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#065F46] text-white text-xs font-semibold">
-                              <Utensils className="w-3.5 h-3.5" />
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#065F46] text-white text-[11px] font-semibold shrink-0">
+                              <Utensils className="w-3 h-3" />
                               {tableLabel}
                             </span>
-                            <span className="font-mono text-sm font-semibold text-[#1E293B]">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                                isNew
+                                  ? 'bg-[#FEF3C7] text-[#92400E]'
+                                  : 'bg-[#ECFDF5] text-[#065F46]'
+                              }`}
+                            >
+                              {isNew ? 'Nouvelle' : 'Acceptée'}
+                            </span>
+                            <span className="font-mono text-xs font-semibold text-[#1E293B]">
                               {order.orderNumber}
                             </span>
                           </div>
                           {created && (
-                            <span className="inline-flex items-center gap-1 text-xs text-[#64748B] font-mono tabular-nums">
-                              <Clock className="w-3.5 h-3.5" />
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[#64748B] font-mono tabular-nums">
+                              <Clock className="w-3 h-3" />
                               {formatTime(created)}
                             </span>
                           )}
                         </div>
 
                         {order.customerName && (
-                          <p className="text-xs text-[#475569]">
+                          <p className="text-[11px] text-[#475569]">
                             Client : <strong className="text-[#1E293B]">{order.customerName}</strong>
                           </p>
                         )}
 
-                        <ul className="divide-y divide-[#F1F5F9] border-t border-b border-[#F1F5F9] py-1">
+                        <ul className="divide-y divide-[#F1F5F9] border-t border-b border-[#F1F5F9]">
                           {order.items.map((item, idx) => (
                             <li
                               key={`${item.menuItemId}-${idx}`}
-                              className="py-1.5 flex items-baseline justify-between gap-3 text-sm"
+                              className="py-1 flex items-baseline justify-between gap-2 text-xs"
                             >
-                              <span className="text-[#1E293B]">
-                                <strong className="font-mono text-[#059669] mr-1.5">
+                              <span className="text-[#1E293B] truncate">
+                                <strong className="font-mono text-[#059669] mr-1">
                                   {item.quantity}×
                                 </strong>
                                 {item.name}
                               </span>
-                              <span className="font-mono text-xs text-[#475569] tabular-nums shrink-0">
+                              <span className="font-mono text-[11px] text-[#475569] tabular-nums shrink-0">
                                 {formatMoney(item.price * item.quantity, currency)}
                               </span>
                             </li>
@@ -659,69 +803,81 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         </ul>
 
                         {order.notes && (
-                          <p className="text-xs bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-3 py-2">
-                            Note : {order.notes}
+                          <p className="text-[11px] bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-lg px-2 py-1">
+                            {order.notes}
                           </p>
                         )}
 
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-xs text-[#64748B]">
-                            Paiement : <strong className="text-[#1E293B]">Espèces</strong>
-                          </span>
-                          <span className="font-mono text-xl font-bold text-[#065F46] tabular-nums">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-[#64748B]">Espèces</span>
+                          <span className="font-mono text-base font-bold text-[#065F46] tabular-nums">
                             {formatMoney(order.total, currency)}
                           </span>
                         </div>
                       </div>
 
-                      <div className="space-y-2 pt-2 border-t border-[#F1F5F9]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                            Encaisser &amp; reçu
-                          </span>
-                          {confirmCancelId === order.id ? (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={cancellingId === order.id}
-                                onClick={() => void handleCancelOrderConfirm(order)}
-                                className="px-2.5 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-semibold hover:bg-[#B91C1C] disabled:opacity-60"
-                              >
-                                {cancellingId === order.id ? '…' : 'Confirmer'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmCancelId(null)}
-                                className="px-2.5 py-1 rounded-full border border-[#CBD5E1] bg-white text-[#475569] text-[11px] font-semibold"
-                              >
-                                Non
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isOrderBusy}
-                              onClick={() => setConfirmCancelId(order.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold text-[#DC2626] hover:bg-[#FEF2F2] transition-colors shrink-0"
-                            >
-                              <Ban className="w-3 h-3" />
-                              <span>Annuler</span>
-                            </button>
-                          )}
-                        </div>
+                      <div className="flex items-center gap-1.5 pt-1.5 border-t border-[#F1F5F9]">
+                        {isNew && (
+                          <button
+                            type="button"
+                            disabled={isOrderBusy}
+                            onClick={() => void handleAccept(order)}
+                            className="flex-1 h-10 sm:h-9 px-3 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center justify-center gap-1.5 disabled:opacity-60"
+                          >
+                            {busyKey === `${order.id}:accept` ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4" />
+                            )}
+                            <span>Accepter</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={isOrderBusy}
                           onClick={() => void handleValidateOrder(order, 'cash')}
-                          className="w-full min-h-[44px] px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                          className={`h-10 sm:h-9 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 ${
+                            isNew
+                              ? 'border border-[#059669] bg-[#ECFDF5] text-[#065F46] hover:bg-[#D1FAE5]'
+                              : 'flex-1 bg-[#059669] text-white hover:bg-[#047857]'
+                          }`}
                         >
                           {busyKey === `${order.id}:cash` ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
                           ) : (
                             <CheckCircle2 className="w-4 h-4" />
                           )}
-                          <span>Valider &amp; Encaisser (Espèces)</span>
+                          <span>{isNew ? 'Encaisser' : 'Livrer & encaisser'}</span>
                         </button>
+                        {confirmCancelId === order.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={cancellingId === order.id}
+                              onClick={() => void handleCancelOrderConfirm(order)}
+                              className="h-10 sm:h-9 px-2.5 rounded-xl bg-[#DC2626] text-white text-xs font-semibold"
+                            >
+                              {cancellingId === order.id ? '…' : 'OK'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId(null)}
+                              className="h-10 sm:h-9 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-[#475569] text-xs font-semibold"
+                            >
+                              Non
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isOrderBusy}
+                            onClick={() => setConfirmCancelId(order.id)}
+                            className="h-10 sm:h-9 px-3 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-xs font-semibold text-[#DC2626] flex items-center shrink-0"
+                            aria-label="Annuler"
+                          >
+                            <Ban className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -730,228 +886,348 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             )}
           </section>
 
-          {/* Paid / Delivered history */}
-          <section className="space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-[#475569]">
-                Historique payé &amp; livré ({filteredInvoices.length}) · Total {formatMoney(caisseStats.allTimeTotal, currency)}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="text-xs font-semibold uppercase tracking-wide text-[#475569]">
+                Historique ({filteredInvoices.length}) · {formatMoney(filteredInvoicesTotal, currency)}
               </h2>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 {([
                   { id: 'all', label: 'Toutes' },
-                  { id: 'table', label: 'Tables (QR)' },
+                  { id: 'table', label: 'QR' },
                   { id: 'counter', label: 'Comptoir' },
                 ] as const).map((f) => (
                   <button
                     key={f.id}
                     type="button"
                     onClick={() => setHistoryFilter(f.id)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors ${
+                    className={`h-8 px-3 rounded-full text-xs font-semibold ${
                       historyFilter === f.id
                         ? 'bg-[#065F46] text-white'
-                        : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
+                        : 'bg-white border border-[#E2E8F0] text-[#475569]'
                     }`}
                   >
                     {f.label}
                   </button>
                 ))}
+
+                {(invoices.length > 0 || orders.some((o) => o.status === 'paid' || o.status === 'cancelled')) && (
+                  confirmClearAll ? (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={clearingAll}
+                        onClick={() => void handleClearHistoryConfirm()}
+                        className="h-8 px-3 rounded-full bg-[#DC2626] text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60"
+                      >
+                        {clearingAll && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>Confirmer</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingAll}
+                        onClick={() => setConfirmClearAll(false)}
+                        className="h-8 px-3 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569]"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(true)}
+                      className="h-8 px-3 rounded-full border border-[#FECACA] bg-[#FEF2F2] text-xs font-semibold text-[#DC2626] inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Vider</span>
+                    </button>
+                  )
+                )}
               </div>
             </div>
 
             {filteredInvoices.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-3xl p-8 text-center text-xs text-[#64748B]">
-                Aucune commande encaissée dans cette catégorie.
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 text-center text-xs text-[#64748B]">
+                Aucune vente
               </div>
             ) : (
-              <div className="bg-white border border-[#E2E8F0] rounded-3xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                        <th className="py-3 px-4">Type</th>
-                        <th className="py-3 px-4">Reçu</th>
-                        <th className="py-3 px-4">Table / Place</th>
-                        <th className="py-3 px-4">Paiement</th>
-                        <th className="py-3 px-4">Heure</th>
-                        <th className="py-3 px-4 text-right">Montant</th>
-                        <th className="py-3 px-4 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#F1F5F9] text-sm">
-                      {filteredInvoices.map((inv) => {
-                        const d = toDate(inv.issuedAt);
-                        const linkedOrder = ordersById.get(inv.orderId);
-                        const isTable = inv.source === 'table';
-                        return (
-                          <tr key={inv.id} className="hover:bg-[#F8FAFC]">
-                            <td className="py-3 px-4 whitespace-nowrap">
+              <>
+                {/* Mobile touch-friendly cards */}
+                <div className="sm:hidden space-y-2">
+                  {filteredInvoices.map((inv) => {
+                    const d = toDateOrNull(inv.issuedAt);
+                    const isTable = inv.source === 'table';
+                    const isConfirming = confirmDeleteInvId === inv.id;
+                    return (
+                      <div
+                        key={inv.id}
+                        className="bg-white border border-[#E2E8F0] rounded-2xl p-3 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span
-                                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                                   isTable
                                     ? 'bg-[#ECFDF5] text-[#065F46]'
                                     : 'bg-[#FEF3C7] text-[#92400E]'
                                 }`}
                               >
-                                {isTable ? 'QR Table' : 'Comptoir'}
+                                {isTable ? 'QR' : 'Comptoir'}
                               </span>
-                            </td>
-                            <td className="py-3 px-4 font-mono text-xs font-semibold text-[#1E293B] whitespace-nowrap">
-                              {inv.invoiceNumber}
-                            </td>
-                            <td className="py-3 px-4 text-xs font-medium text-[#1E293B] whitespace-nowrap">
-                              {inv.tableName || 'Comptoir'}
-                            </td>
-                            <td className="py-3 px-4 text-xs text-[#475569] whitespace-nowrap">
-                              {PAYMENT_LABELS[inv.paymentMethod]}
-                            </td>
-                            <td className="py-3 px-4 font-mono text-xs text-[#64748B] tabular-nums whitespace-nowrap">
-                              {d
-                                ? `${d.toLocaleDateString('fr-FR')} ${formatTime(d)}`
-                                : '—'}
-                            </td>
-                            <td className="py-3 px-4 font-mono text-xs font-bold text-[#065F46] tabular-nums text-right whitespace-nowrap">
-                              {formatMoney(inv.total, currency)}
-                            </td>
-                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <span className="font-semibold text-sm text-[#1E293B] truncate">
+                                {inv.tableName || 'Comptoir'}
+                              </span>
+                            </div>
+                            <p className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                              {inv.invoiceNumber} · {d ? `${d.toLocaleDateString('fr-FR')} ${formatTime(d)}` : '—'}
+                            </p>
+                          </div>
+                          <span className="font-mono text-base font-bold text-[#065F46] tabular-nums shrink-0">
+                            {formatMoney(inv.total, currency)}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 pt-1 border-t border-[#F1F5F9]">
+                          <button
+                            type="button"
+                            onClick={() => onViewReceipt(inv, ordersById.get(inv.orderId))}
+                            className="flex-1 h-10 rounded-xl border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] flex items-center justify-center gap-1.5 active:bg-[#F8FAFC]"
+                          >
+                            <Receipt className="w-4 h-4 text-[#059669]" />
+                            <span>Voir / Imprimer reçu</span>
+                          </button>
+                          {isConfirming ? (
+                            <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => onViewReceipt(inv, linkedOrder)}
-                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] hover:border-[#059669] hover:text-[#065F46] transition-colors"
+                                disabled={deletingInvId === inv.id}
+                                onClick={() => void handleDeleteInvoiceConfirm(inv)}
+                                className="h-10 px-3 rounded-xl bg-[#DC2626] text-white text-xs font-semibold"
                               >
-                                <Receipt className="w-3.5 h-3.5" />
-                                <span>Reçu</span>
+                                {deletingInvId === inv.id ? '…' : 'OK'}
                               </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteInvId(null)}
+                                className="h-10 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569]"
+                              >
+                                Non
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteInvId(inv.id)}
+                              className="h-10 w-10 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0"
+                              aria-label="Supprimer cette vente"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
+
+                {/* Desktop/tablet compact table */}
+                <div className="hidden sm:block bg-white border border-[#E2E8F0] rounded-2xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[10px] font-semibold uppercase text-[#64748B]">
+                          <th className="py-1.5 px-2">Type</th>
+                          <th className="py-1.5 px-2">Reçu</th>
+                          <th className="py-1.5 px-2">Place</th>
+                          <th className="py-1.5 px-2">Paiement</th>
+                          <th className="py-1.5 px-2">Date</th>
+                          <th className="py-1.5 px-2 text-right">Montant</th>
+                          <th className="py-1.5 px-2 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#F1F5F9] text-xs">
+                        {filteredInvoices.map((inv) => {
+                          const d = toDateOrNull(inv.issuedAt);
+                          const isTable = inv.source === 'table';
+                          const isConfirming = confirmDeleteInvId === inv.id;
+                          return (
+                            <tr key={inv.id} className="hover:bg-[#F8FAFC]">
+                              <td className="py-1.5 px-2 whitespace-nowrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                    isTable
+                                      ? 'bg-[#ECFDF5] text-[#065F46]'
+                                      : 'bg-[#FEF3C7] text-[#92400E]'
+                                  }`}
+                                >
+                                  {isTable ? 'QR' : 'Comptoir'}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-2 font-mono text-[11px] font-semibold text-[#1E293B] whitespace-nowrap">
+                                {inv.invoiceNumber}
+                              </td>
+                              <td className="py-1.5 px-2 font-medium text-[#1E293B] whitespace-nowrap">
+                                {inv.tableName || 'Comptoir'}
+                              </td>
+                              <td className="py-1.5 px-2 text-[#475569] whitespace-nowrap">
+                                {PAYMENT_LABELS[inv.paymentMethod]}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono text-[11px] text-[#64748B] tabular-nums whitespace-nowrap">
+                                {d ? `${d.toLocaleDateString('fr-FR')} ${formatTime(d)}` : '—'}
+                              </td>
+                              <td className="py-1.5 px-2 font-mono font-bold text-[#065F46] tabular-nums text-right whitespace-nowrap">
+                                {formatMoney(inv.total, currency)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => onViewReceipt(inv, ordersById.get(inv.orderId))}
+                                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full border border-[#CBD5E1] bg-white text-[11px] font-semibold text-[#1E293B] hover:border-[#059669]"
+                                  >
+                                    <Receipt className="w-3 h-3" />
+                                    <span>Reçu</span>
+                                  </button>
+                                  {isConfirming ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={deletingInvId === inv.id}
+                                        onClick={() => void handleDeleteInvoiceConfirm(inv)}
+                                        className="h-7 px-2 rounded-full bg-[#DC2626] text-white text-[11px] font-semibold"
+                                      >
+                                        {deletingInvId === inv.id ? '…' : 'OK'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteInvId(null)}
+                                        className="h-7 px-2 rounded-full border border-[#CBD5E1] bg-white text-[11px] font-semibold text-[#475569]"
+                                      >
+                                        Non
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteInvId(inv.id)}
+                                      className="h-7 w-7 rounded-full border border-[#FECACA] bg-[#FEF2F2] text-[#DC2626] inline-flex items-center justify-center"
+                                      aria-label="Supprimer"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
             )}
           </section>
         </div>
       )}
 
-      {/* TAB 2: PLATS & CATEGORIES */}
+      {/* TAB 2: PLATS */}
       {tab === 'inventory' && (
-        <div className="space-y-6">
-          <CategoriesManager
-            categories={categories}
-            menuItems={menuItems}
-            dishCategoryLabels={dishCategoryLabels}
-            onAddCategory={onAddCategory}
-            onRenameCategory={onRenameCategory}
-            onDeleteCategory={onDeleteCategory}
-          />
-
-          <section className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-2xl font-semibold text-[#1E293B]">
-                  Plats ({menuItems.length})
-                </h2>
-                <p className="text-xs text-[#64748B]">
-                  Ajoutez vos plats avec nom, prix en FCFA, catégorie et photo.
-                </p>
-              </div>
+        <div className="space-y-2.5">
+          <section className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-[#1E293B]">
+                Plats ({menuItems.length})
+              </h2>
               <button
                 type="button"
                 onClick={() => {
                   setEditingDish(null);
                   setEditorOpen(true);
                 }}
-                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 shrink-0 shadow-sm"
+                className="h-8 px-3 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center gap-1 shrink-0"
               >
-                <Plus className="w-4 h-4" />
-                <span>Ajouter avec photo</span>
+                <Plus className="w-3.5 h-3.5" />
+                <span>Avec photo</span>
               </button>
             </div>
 
-            {/* Instant 1-line Quick-Add dish form */}
             <form
               onSubmit={(e) => void handleQuickAddDish(e)}
-              className="bg-white border border-[#A7F3D0] rounded-3xl p-4 grid grid-cols-1 sm:grid-cols-12 gap-2.5 shadow-xs"
+              className="bg-white border border-[#A7F3D0] rounded-2xl p-2 grid grid-cols-2 sm:grid-cols-12 gap-1.5"
             >
               <input
                 type="text"
                 maxLength={80}
                 value={quickName}
                 onChange={(e) => setQuickName(e.target.value)}
-                placeholder="Nom du plat (ex : Poulet Yassa)"
-                className="sm:col-span-5 min-h-[42px] px-4 rounded-xl border border-[#CBD5E1] text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                placeholder="Nom du plat"
+                className="col-span-2 sm:col-span-5 h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
               />
               <input
                 type="text"
-                inputMode="decimal"
+                inputMode={currency === 'XOF' ? 'numeric' : 'decimal'}
                 value={quickPrice}
-                onChange={(e) => setQuickPrice(e.target.value)}
-                placeholder={`Prix (${currency === 'XOF' ? 'FCFA' : currency})`}
-                className="sm:col-span-2 min-h-[42px] px-3.5 rounded-xl border border-[#CBD5E1] font-mono text-sm tabular-nums text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                onChange={(e) => setQuickPrice(formatPriceInput(e.target.value, currency !== 'XOF'))}
+                placeholder={currency === 'XOF' ? 'Prix CFA (ex: 2 500)' : `Prix ${currency}`}
+                className="sm:col-span-2 h-9 px-2.5 rounded-xl border border-[#CBD5E1] font-mono text-xs tabular-nums text-[#1E293B] focus:outline-none focus:border-[#059669]"
               />
               <select
-                value={quickCategory || categories[0]?.label || 'Plats'}
+                value={
+                  quickCategory && categories.some((c) => c.label === quickCategory)
+                    ? quickCategory
+                    : categories[0]?.label || 'Plats'
+                }
                 onChange={(e) => setQuickCategory(e.target.value)}
-                className="sm:col-span-3 min-h-[42px] px-3 rounded-xl border border-[#CBD5E1] bg-white text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                className="sm:col-span-3 h-9 px-2 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
               >
                 {categories.map((c) => (
-                  <option key={c.id} value={c.label}>
-                    {c.label}
-                  </option>
+                  <option key={c.id} value={c.label}>{c.label}</option>
                 ))}
               </select>
               <button
                 type="submit"
                 disabled={quickSaving || !quickName.trim() || !quickPrice.trim()}
-                className="sm:col-span-2 min-h-[42px] px-4 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-50 flex items-center justify-center gap-1.5"
+                className="col-span-2 sm:col-span-2 h-9 px-3 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-50 flex items-center justify-center gap-1"
               >
-                {quickSaving ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Plus className="w-4 h-4" />
-                )}
+                {quickSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
                 <span>Ajouter</span>
               </button>
             </form>
 
             {dishNotice && (
-              <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-4 py-3 rounded-2xl flex items-center justify-between gap-2">
+              <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2">
                 <span>{dishNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setDishNotice(null)}
-                  className="underline font-semibold shrink-0"
-                >
-                  Fermer
+                <button type="button" onClick={() => setDishNotice(null)} className="underline font-semibold">
+                  OK
                 </button>
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="relative flex-1 max-w-sm">
-                <Search className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="relative flex-1 min-w-[160px] max-w-xs">
+                <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={dishSearch}
                   onChange={(e) => setDishSearch(e.target.value)}
-                  placeholder="Rechercher un plat ou une catégorie…"
-                  className="w-full h-10 pl-10 pr-4 rounded-full border border-[#E2E8F0] bg-white text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  placeholder="Rechercher…"
+                  className="w-full h-8 pl-8 pr-3 rounded-full border border-[#E2E8F0] bg-white text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
                 />
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
                 {(['active', 'archived', 'all'] as const).map((f) => {
                   const labels = { active: 'Actifs', archived: 'Archivés', all: 'Tous' };
-                  const active = dishFilter === f;
                   return (
                     <button
                       key={f}
                       type="button"
                       onClick={() => setDishFilter(f)}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-colors ${
-                        active
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+                        dishFilter === f
                           ? 'bg-[#065F46] text-white'
-                          : 'bg-white border border-[#E2E8F0] text-[#475569] hover:border-[#059669]'
+                          : 'bg-white border border-[#E2E8F0] text-[#475569]'
                       }`}
                     >
                       {labels[f]}
@@ -962,141 +1238,124 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
 
             {filteredDishes.length === 0 ? (
-              <div className="bg-white border border-[#E2E8F0] rounded-3xl p-8 text-center text-xs text-[#64748B]">
-                Aucun plat trouvé.
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-4 text-center text-xs text-[#64748B]">
+                Aucun plat
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
                 {filteredDishes.map((item) => {
-                  const catLabel = getDishDisplayCategory(item, dishCategoryLabels);
                   const isConfirming = confirmDeleteDishId === item.id;
                   return (
                     <div
                       key={item.id}
-                      className={`bg-white border rounded-3xl overflow-hidden flex flex-col justify-between shadow-sm ${
-                        item.available ? 'border-[#E2E8F0]' : 'border-[#E2E8F0] opacity-75'
+                      className={`bg-white border border-[#E2E8F0] rounded-2xl overflow-hidden flex flex-col justify-between ${
+                        item.available ? '' : 'opacity-80'
                       }`}
                     >
                       <div>
-                        <div className="aspect-[4/3] bg-[#F1F5F9] overflow-hidden relative">
+                        <div className="aspect-[16/10] bg-[#F1F5F9] overflow-hidden relative">
                           <DishImage
                             src={item.imageUrl}
                             alt={item.name}
                             category={item.category}
                             className="w-full h-full object-cover"
                           />
-                          <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-white/90 text-[#1E293B] text-[11px] font-semibold backdrop-blur-xs">
-                            {catLabel}
+                          <span className="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-full bg-white/90 text-[#1E293B] text-[10px] font-semibold">
+                            {item.category}
                           </span>
                           {!item.available && (
-                            <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-slate-900/75 text-white text-[11px] font-semibold">
+                            <span className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-full bg-[#FEF3C7] border border-[#FCD34D] text-[#92400E] text-[10px] font-semibold">
                               Archivé
                             </span>
                           )}
                         </div>
-                        <div className="p-4 space-y-2">
-                          <div className="flex items-start justify-between gap-2">
-                            <h3 className="font-semibold text-sm text-[#1E293B] leading-snug">
-                              {item.name}
-                            </h3>
-                            <span className="font-mono text-sm font-bold text-[#065F46] tabular-nums whitespace-nowrap">
-                              {formatMoney(item.price, currency)}
-                            </span>
-                          </div>
-                          {item.description && (
-                            <p className="text-xs text-[#64748B] line-clamp-2">
-                              {item.description}
-                            </p>
-                          )}
+                        <div className="p-2 flex items-start justify-between gap-2">
+                          <h3 className="font-semibold text-xs text-[#1E293B] leading-snug line-clamp-1">
+                            {item.name}
+                          </h3>
+                          <span className="font-mono text-xs font-bold text-[#065F46] tabular-nums whitespace-nowrap">
+                            {formatMoney(item.price, currency)}
+                          </span>
                         </div>
                       </div>
 
-                      <div className="px-4 pb-4 space-y-2.5">
-                        {/* Stock stepper */}
-                        <div className="flex items-center justify-between bg-[#F4F7F5] rounded-xl px-3 py-2">
-                          <span className="text-xs font-medium text-[#475569]">
+                      <div className="px-2 pb-2 space-y-1.5">
+                        <div className="flex items-center justify-between bg-[#F4F7F5] rounded-lg px-2 py-1">
+                          <span className="text-[11px] font-medium text-[#475569]">
                             Stock :{' '}
                             <strong
                               className={`font-mono tabular-nums ${
-                                item.stock <= item.lowStockThreshold
-                                  ? 'text-[#DC2626]'
-                                  : 'text-[#1E293B]'
+                                item.stock <= item.lowStockThreshold ? 'text-[#DC2626]' : 'text-[#1E293B]'
                               }`}
                             >
                               {item.stock}
                             </strong>
                           </span>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
-                              onClick={() => void onAdjustStock(item, -1, 'Ajustement manuel')}
+                              onClick={() => void onAdjustStock(item, -1)}
                               aria-label="Retirer 1"
-                              className="w-7 h-7 rounded-lg bg-white border border-[#E2E8F0] flex items-center justify-center text-[#475569] hover:border-[#059669]"
+                              className="w-6 h-6 rounded bg-white border border-[#E2E8F0] flex items-center justify-center text-[#475569]"
                             >
-                              <Minus className="w-3.5 h-3.5" />
+                              <Minus className="w-3 h-3" />
                             </button>
                             <button
                               type="button"
-                              onClick={() => void onAdjustStock(item, 1, 'Ajustement manuel')}
+                              onClick={() => void onAdjustStock(item, 1)}
                               aria-label="Ajouter 1"
-                              className="w-7 h-7 rounded-lg bg-white border border-[#E2E8F0] flex items-center justify-center text-[#475569] hover:border-[#059669]"
+                              className="w-6 h-6 rounded bg-white border border-[#E2E8F0] flex items-center justify-center text-[#475569]"
                             >
-                              <Plus className="w-3.5 h-3.5" />
+                              <Plus className="w-3 h-3" />
                             </button>
                           </div>
                         </div>
 
-                        {/* Actions */}
                         {isConfirming ? (
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => void handleDishDelete(item)}
-                              className="flex-1 min-h-[36px] rounded-xl bg-[#DC2626] text-white text-xs font-semibold hover:bg-[#B91C1C]"
+                              className="flex-1 h-7 rounded-lg bg-[#DC2626] text-white text-[11px] font-semibold"
                             >
-                              Confirmer
+                              OK
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteDishId(null)}
-                              className="flex-1 min-h-[36px] rounded-xl border border-[#CBD5E1] bg-white text-[#475569] text-xs font-semibold"
+                              className="flex-1 h-7 rounded-lg border border-[#CBD5E1] bg-white text-[#475569] text-[11px] font-semibold"
                             >
-                              Annuler
+                              Non
                             </button>
                           </div>
                         ) : (
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => {
                                 setEditingDish(item);
                                 setEditorOpen(true);
                               }}
-                              className="flex-1 min-h-[36px] rounded-xl border border-[#CBD5E1] bg-white text-[#1E293B] text-xs font-semibold hover:border-[#059669] hover:text-[#065F46] flex items-center justify-center gap-1"
+                              className="flex-1 h-7 rounded-lg border border-[#CBD5E1] bg-white text-[#1E293B] text-[11px] font-semibold hover:border-[#059669] flex items-center justify-center gap-1"
                             >
-                              <Pencil className="w-3.5 h-3.5" />
+                              <Pencil className="w-3 h-3" />
                               <span>Modifier</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => void onToggleItemAvailable(item)}
-                              className="min-h-[36px] px-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] text-xs font-semibold hover:border-[#059669] flex items-center justify-center gap-1"
+                              className="h-7 px-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] text-[11px] font-semibold flex items-center justify-center"
                               title={item.available ? 'Archiver' : 'Restaurer'}
                             >
-                              {item.available ? (
-                                <Archive className="w-3.5 h-3.5" />
-                              ) : (
-                                <RotateCcw className="w-3.5 h-3.5" />
-                              )}
-                              <span>{item.available ? 'Archiver' : 'Restaurer'}</span>
+                              {item.available ? <Archive className="w-3 h-3" /> : <RotateCcw className="w-3 h-3" />}
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteDishId(item.id)}
                               aria-label="Supprimer"
-                              className="min-h-[36px] w-9 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center hover:bg-[#FEE2E2] shrink-0"
+                              className="h-7 w-7 rounded-lg border border-[#FECACA] bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="w-3 h-3" />
                             </button>
                           </div>
                         )}
@@ -1124,7 +1383,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: PLACES & CODES QR */}
+      {/* TAB: DÉPENSES & BÉNÉFICE NET */}
+      {tab === 'expenses' && (
+        <ExpensesView
+          expenses={expenses}
+          invoices={invoices}
+          settings={settings}
+          onSaveExpense={onSaveExpense}
+          onDeleteExpense={onDeleteExpense}
+        />
+      )}
+
+      {/* TAB 3: PLACES & QR */}
       {tab === 'places' && (
         <QrCodeHub
           tables={tables}
@@ -1135,58 +1405,44 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         />
       )}
 
-      {/* TAB 4: PARAMÈTRES & CODES PIN */}
+      {/* TAB 4: PARAMÈTRES & PIN */}
       {tab === 'settings' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Restaurant settings */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
           <form
             onSubmit={handleSettingsSubmit}
-            className="bg-white border border-[#E2E8F0] rounded-3xl p-6 space-y-4"
+            className="bg-white border border-[#E2E8F0] rounded-2xl p-3 space-y-2.5"
           >
-            <div>
-              <h2 className="font-display text-2xl font-semibold text-[#1E293B]">
-                Informations du restaurant
-              </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                Personnalisez le nom, la devise, la TVA, l’adresse et le Wi-Fi client.
-              </p>
-            </div>
+            <h2 className="font-display text-lg font-semibold text-[#1E293B]">Restaurant</h2>
 
-            <div className="space-y-3">
+            <div className="space-y-2">
               <div>
-                <label className="block text-xs font-semibold text-[#475569] mb-1">
-                  Nom du restaurant
-                </label>
+                <label className="block text-[11px] font-semibold text-[#475569] mb-1">Nom</label>
                 <input
                   type="text"
                   value={restName}
                   onChange={(e) => setRestName(e.target.value)}
                   maxLength={60}
-                  className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
                   required
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">
-                    Devise
-                  </label>
+                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">Devise</label>
                   <select
                     value={restCurrency}
                     onChange={(e) => setRestCurrency(e.target.value as CurrencyCode)}
-                    className="w-full h-11 px-3 rounded-xl border border-[#CBD5E1] bg-white text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B]"
                   >
-                    <option value="XOF">FCFA (XOF)</option>
+                    <option value="XOF">CFA (XOF)</option>
                     <option value="EUR">Euro (EUR)</option>
                     <option value="USD">Dollar (USD)</option>
-                    <option value="CHF">Franc suisse (CHF)</option>
+                    <option value="CHF">CHF</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">
-                    TVA (%)
-                  </label>
+                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">TVA (%)</label>
                   <input
                     type="number"
                     min="0"
@@ -1194,46 +1450,39 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     step="0.5"
                     value={restTax}
                     onChange={(e) => setRestTax(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] font-mono text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                    className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] font-mono text-xs text-[#1E293B]"
                   />
-                  <p className="text-[11px] text-[#64748B] mt-1">
-                    0% par défaut (18% au Mali si applicable)
-                  </p>
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#475569] mb-1">
-                  Adresse (optionnel)
-                </label>
+                <label className="block text-[11px] font-semibold text-[#475569] mb-1">Adresse</label>
                 <input
                   type="text"
                   value={restAddress}
                   onChange={(e) => setRestAddress(e.target.value)}
                   maxLength={120}
-                  placeholder="Ex. Hamdallaye ACI 2000, Bamako"
-                  className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  placeholder="Optionnel"
+                  className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs text-[#1E293B]"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#475569] mb-1">
-                  Wi-Fi client (optionnel)
-                </label>
+                <label className="block text-[11px] font-semibold text-[#475569] mb-1">Wi-Fi</label>
                 <input
                   type="text"
                   value={restWifi}
                   onChange={(e) => setRestWifi(e.target.value)}
                   maxLength={60}
-                  placeholder="Nom du réseau affiché sur le reçu"
-                  className="w-full h-11 px-3.5 rounded-xl border border-[#CBD5E1] text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  placeholder="Optionnel"
+                  className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs text-[#1E293B]"
                 />
               </div>
             </div>
 
             {settingsMsg && (
               <p
-                className={`text-xs font-medium px-3 py-2 rounded-xl ${
+                className={`text-xs font-medium px-2.5 py-1.5 rounded-lg ${
                   settingsMsg.type === 'ok'
                     ? 'bg-[#ECFDF5] text-[#065F46]'
                     : 'bg-[#FEF2F2] text-[#B91C1C]'
@@ -1246,121 +1495,332 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <button
               type="submit"
               disabled={savingSettings}
-              className="min-h-[44px] w-full rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] disabled:opacity-60 flex items-center justify-center gap-2 transition-colors"
+              className="h-9 w-full rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-60 flex items-center justify-center gap-1.5"
             >
-              {savingSettings ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Save className="w-4 h-4" />
-              )}
-              <span>Enregistrer les paramètres</span>
+              {savingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              <span>Enregistrer</span>
             </button>
           </form>
 
-          {/* PIN codes: Admin & Caissier only */}
-          <div className="space-y-4">
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-6 space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center">
-                  <KeyRound className="w-4 h-4" />
+          <div className="space-y-2.5">
+            <div className="bg-white border border-[#E2E8F0] rounded-2xl p-3 space-y-2">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center">
+                  <KeyRound className="w-3.5 h-3.5" />
                 </div>
                 <div>
-                  <h2 className="font-display text-xl font-semibold text-[#1E293B]">
-                    Code PIN Admin
-                  </h2>
-                  <p className="text-xs text-[#64748B]">
-                    Accès complet (5 chiffres, stocké sur cet appareil).
-                  </p>
+                  <h2 className="font-display text-base font-semibold text-[#1E293B]">PIN Admin</h2>
+                  <p className="text-[11px] text-[#64748B]">5 chiffres · synchronisé</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <input
                   type="password"
                   inputMode="numeric"
                   maxLength={5}
                   value={adminPinInput}
                   onChange={(e) => setAdminPinInput(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                  placeholder="Nouveau code (5 chiffres)"
-                  className="flex-1 h-11 px-3.5 rounded-xl border border-[#CBD5E1] font-mono text-sm tracking-widest focus:outline-none focus:border-[#059669]"
+                  placeholder="•••••"
+                  className="flex-1 h-9 px-3 rounded-xl border border-[#CBD5E1] font-mono text-xs tracking-widest"
                 />
                 <button
                   type="button"
-                  onClick={() => void handleUpdatePin('admin', adminPinInput)}
-                  className="h-11 px-5 rounded-xl bg-[#065F46] text-white text-xs font-semibold hover:bg-[#059669] transition-colors shrink-0"
+                  onClick={() => void handleUpdateAdminPin(adminPinInput)}
+                  className="h-10 sm:h-9 px-4 rounded-xl bg-[#065F46] text-white text-xs font-semibold shrink-0"
                 >
                   Modifier
                 </button>
               </div>
-              {pinFeedback.admin && (
+              {adminPinFeedback && (
                 <p
-                  className={`text-xs font-medium ${
-                    pinFeedback.admin.type === 'ok' ? 'text-[#059669]' : 'text-[#DC2626]'
+                  className={`text-[11px] font-medium ${
+                    adminPinFeedback.type === 'ok' ? 'text-[#059669]' : 'text-[#DC2626]'
                   }`}
                 >
-                  {pinFeedback.admin.text}
+                  {adminPinFeedback.text}
                 </p>
               )}
             </div>
 
-            <div className="bg-white border border-[#E2E8F0] rounded-3xl p-6 space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center">
-                  <KeyRound className="w-4 h-4" />
+            <div className="bg-white border border-[#E2E8F0] rounded-2xl p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center shrink-0">
+                    <Users className="w-3.5 h-3.5" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-[#1E293B]">
+                      Caissiers ({cashiers.length})
+                    </h2>
+                    <p className="text-[11px] text-[#64748B]">Code à 5 chiffres · synchronisé</p>
+                  </div>
+                </div>
+              </div>
+
+              {cashiers.length === 0 ? (
+                <p className="text-[11px] bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] px-2.5 py-2 rounded-xl">
+                  Aucun caissier nommé. Code par défaut actif :{' '}
+                  <strong className="font-mono">{DEFAULT_CASHIER_PIN}</strong>. Ajoutez vos caissiers ci-dessous.
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {cashiers.map((c) => {
+                    const isEditing = editingCashierId === c.id;
+                    const isConfirmingDel = confirmDeleteCashierId === c.id;
+                    const isBusy = savingCashierId === c.id;
+                    return (
+                      <li
+                        key={c.id}
+                        className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 space-y-2"
+                      >
+                        {isEditing ? (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={editCashierName}
+                                onChange={(e) => setEditCashierName(e.target.value)}
+                                placeholder="Nom du caissier"
+                                className="h-10 sm:h-9 px-3 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                              />
+                              <input
+                                type="password"
+                                inputMode="numeric"
+                                maxLength={5}
+                                value={editCashierPin}
+                                onChange={(e) => setEditCashierPin(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                                placeholder="Nouveau PIN (vide = garder)"
+                                className="h-10 sm:h-9 px-3 rounded-xl border border-[#CBD5E1] bg-white font-mono text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                              />
+                            </div>
+                            <div className="flex items-center gap-1.5 justify-end">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleSaveCashierEdit(c.id)}
+                                className="h-9 sm:h-8 px-3.5 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-60 inline-flex items-center gap-1"
+                              >
+                                {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                                <span>Enregistrer</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setEditingCashierId(null)}
+                                className="h-9 sm:h-8 px-3 rounded-xl border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569]"
+                              >
+                                Annuler
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-semibold text-xs text-[#1E293B] truncate">
+                                {c.name}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                                  c.active
+                                    ? 'bg-[#ECFDF5] text-[#065F46]'
+                                    : 'bg-[#E2E8F0] text-[#475569]'
+                                }`}
+                              >
+                                {c.active ? 'Actif' : 'Désactivé'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {isConfirmingDel ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleConfirmDeleteCashier(c)}
+                                    className="h-9 sm:h-8 px-2.5 rounded-xl bg-[#DC2626] text-white text-xs font-semibold"
+                                  >
+                                    {isBusy ? '…' : 'OK'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmDeleteCashierId(null)}
+                                    className="h-9 sm:h-8 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569]"
+                                  >
+                                    Non
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => startEditCashier(c)}
+                                    className="h-9 sm:h-8 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs font-semibold text-[#1E293B] hover:border-[#059669] inline-flex items-center gap-1"
+                                    aria-label={`Modifier ${c.name}`}
+                                  >
+                                    <Pencil className="w-3.5 h-3.5 text-[#059669]" />
+                                    <span>Modifier</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleCashierActive(c)}
+                                    className={`h-9 sm:h-8 w-9 sm:w-8 rounded-xl border flex items-center justify-center ${
+                                      c.active
+                                        ? 'border-[#CBD5E1] bg-white text-[#64748B] hover:text-[#B45309]'
+                                        : 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
+                                    }`}
+                                    aria-label={c.active ? `Désactiver ${c.name}` : `Activer ${c.name}`}
+                                    title={c.active ? 'Désactiver' : 'Activer'}
+                                  >
+                                    {c.active ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmDeleteCashierId(c.id)}
+                                    className="h-9 sm:h-8 w-9 sm:w-8 rounded-xl border border-[#FECACA] bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center"
+                                    aria-label={`Supprimer ${c.name}`}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              <form onSubmit={(e) => void handleAddCashierSubmit(e)} className="pt-2 border-t border-[#F1F5F9] space-y-2">
+                <p className="text-[11px] font-semibold text-[#475569]">Ajouter un caissier</p>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={newCashierName}
+                    onChange={(e) => setNewCashierName(e.target.value)}
+                    placeholder="Nom (ex: Awa)"
+                    className="sm:col-span-6 h-10 sm:h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={5}
+                    value={newCashierPin}
+                    onChange={(e) => setNewCashierPin(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                    placeholder="PIN (5 chiffres)"
+                    className="sm:col-span-3 h-10 sm:h-9 px-3 rounded-xl border border-[#CBD5E1] font-mono text-xs text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={addingCashier || !newCashierName.trim() || newCashierPin.length !== 5}
+                    className="sm:col-span-3 h-10 sm:h-9 px-3 rounded-xl bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] disabled:opacity-50 inline-flex items-center justify-center gap-1"
+                  >
+                    {addingCashier ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
+                    <span>Ajouter</span>
+                  </button>
+                </div>
+              </form>
+
+              {cashierFeedback && (
+                <p
+                  className={`text-[11px] font-medium px-2.5 py-1.5 rounded-lg ${
+                    cashierFeedback.type === 'ok'
+                      ? 'bg-[#ECFDF5] text-[#065F46]'
+                      : 'bg-[#FEF2F2] text-[#B91C1C]'
+                  }`}
+                >
+                  {cashierFeedback.text}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="lg:col-span-2 bg-white border border-[#E2E8F0] rounded-2xl p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center shrink-0">
+                  <Download className="w-3.5 h-3.5" />
                 </div>
                 <div>
-                  <h2 className="font-display text-xl font-semibold text-[#1E293B]">
-                    Code PIN Caissier
+                  <h2 className="font-display text-base font-semibold text-[#1E293B]">
+                    Exporter les ventes (CSV)
                   </h2>
-                  <p className="text-xs text-[#64748B]">
-                    Accès caisse uniquement (5 chiffres, stocké sur cet appareil).
+                  <p className="text-[11px] text-[#64748B]">
+                    Compatible Excel · {exportInvoicesPreview.count} vente
+                    {exportInvoicesPreview.count > 1 ? 's' : ''} ·{' '}
+                    <span className="font-mono font-semibold text-[#065F46] tabular-nums">
+                      {formatMoney(exportInvoicesPreview.total, currency)}
+                    </span>
                   </p>
                 </div>
               </div>
-              {cashierIsDefault && (
-                <p className="text-xs bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] px-3 py-2 rounded-xl">
-                  Code par défaut actuel : <strong className="font-mono">{DEFAULT_CASHIER_PIN}</strong>. Pensez à le personnaliser.
-                </p>
-              )}
-              <div className="flex items-center gap-2">
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={5}
-                  value={cashierPinInput}
-                  onChange={(e) => setCashierPinInput(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                  placeholder="Nouveau code (5 chiffres)"
-                  className="flex-1 h-11 px-3.5 rounded-xl border border-[#CBD5E1] font-mono text-sm tracking-widest focus:outline-none focus:border-[#059669]"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleUpdatePin('cashier', cashierPinInput)}
-                  className="h-11 px-5 rounded-xl bg-[#065F46] text-white text-xs font-semibold hover:bg-[#059669] transition-colors shrink-0"
-                >
-                  Modifier
-                </button>
-              </div>
-              {pinFeedback.cashier && (
-                <p
-                  className={`text-xs font-medium ${
-                    pinFeedback.cashier.type === 'ok' ? 'text-[#059669]' : 'text-[#DC2626]'
-                  }`}
-                >
-                  {pinFeedback.cashier.text}
-                </p>
-              )}
+
+              <button
+                type="button"
+                disabled={exportInvoicesPreview.count === 0}
+                onClick={handleExportCsv}
+                className="h-10 sm:h-9 px-4 rounded-full bg-[#059669] hover:bg-[#047857] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 w-full sm:w-auto"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Exporter CSV</span>
+              </button>
             </div>
 
-            <div
-              className={`rounded-2xl border px-4 py-3 text-xs leading-relaxed ${
-                cloudConfigSynced
-                  ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
-                  : 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]'
-              }`}
-            >
-              {cloudConfigSynced
-                ? 'Catégories et codes PIN synchronisés automatiquement sur tous vos appareils.'
-                : 'Les catégories contenant des plats se synchronisent déjà automatiquement sur tous vos appareils. La synchronisation complète des codes PIN et des catégories vides sera active dès le déploiement des règles Firestore.'}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {(
+                [
+                  { id: 'all', label: 'Tout' },
+                  { id: 'month', label: 'Ce mois' },
+                  { id: '7days', label: '7 jours' },
+                  { id: 'today', label: "Aujourd'hui" },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setExportPeriod(p.id);
+                    setExportFeedback(null);
+                  }}
+                  className={`h-8 px-3 rounded-full text-xs font-semibold ${
+                    exportPeriod === p.id
+                      ? 'bg-[#065F46] text-white'
+                      : 'bg-[#F1F5F9] text-[#475569] hover:bg-[#E2E8F0]'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
+
+            {exportFeedback && (
+              <p
+                className={`text-[11px] font-medium px-2.5 py-1.5 rounded-lg ${
+                  exportFeedback.type === 'ok'
+                    ? 'bg-[#ECFDF5] text-[#065F46]'
+                    : 'bg-[#FEF2F2] text-[#B91C1C]'
+                }`}
+              >
+                {exportFeedback.text}
+              </p>
+            )}
+          </div>
+
+          <div className="lg:col-span-2">
+            <CategoriesManager
+              categories={categories}
+              menuItems={menuItems}
+              onAddCategory={onAddCategory}
+              onRenameCategory={onRenameCategory}
+              onDeleteCategory={onDeleteCategory}
+            />
           </div>
         </div>
       )}
@@ -1369,7 +1829,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         <CounterSaleModal
           menuItems={menuItems}
           categories={categories}
-          dishCategoryLabels={dishCategoryLabels}
           settings={settings}
           onCompleteSale={onDirectCounterSale}
           onClose={() => setCounterModalOpen(false)}
@@ -1385,6 +1844,36 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           onClose={() => setRapportZOpen(false)}
         />
       )}
+
+      {/* Sticky mobile bottom tab bar for thumb-friendly navigation */}
+      <nav
+        aria-label="Navigation administration"
+        className="no-print md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E2E8F0] pb-safe"
+      >
+        <div className="grid grid-cols-5 gap-1 px-1.5 pt-1.5">
+          {ADMIN_TABS.map((t) => {
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onTabChange(t.id)}
+                className={`relative h-12 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                  active ? 'bg-[#ECFDF5] text-[#065F46]' : 'text-[#64748B]'
+                }`}
+              >
+                {t.icon}
+                <span>{t.shortLabel}</span>
+                {t.id === 'orders' && pendingOrders.length > 0 && (
+                  <span className="absolute top-1 right-3 min-w-[16px] h-4 px-1 rounded-full bg-[#059669] text-white font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
+                    {pendingOrders.length}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
     </div>
   );
 };

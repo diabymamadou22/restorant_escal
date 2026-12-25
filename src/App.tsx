@@ -15,6 +15,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -29,7 +30,9 @@ import type {
   AdminTab,
   AppView,
   BaseMenuCategory,
+  CashierAccount,
   DiningTable,
+  Expense,
   Invoice,
   MenuItem,
   Order,
@@ -40,23 +43,20 @@ import type {
   RestaurantSettings,
 } from './types';
 import {
+  commitOfflineSafe,
   db,
   handleFirestoreError,
   OperationType,
   reconnectFirestore,
   sanitizeId,
   testConnection,
+  toDateOrNull,
 } from './lib/firebase';
 import { DEFAULT_SETTINGS, formatMoney } from './lib/constants';
 import {
-  getBaseCategoryForLabel,
-  getDishDisplayCategory,
-  isBaseMenuCategory,
   loadCategories,
-  loadDishCategoryLabels,
   mergeCategoriesFromMenuItems,
   saveCategories,
-  saveDishCategoryLabel,
   type CategoryItem,
 } from './lib/categories';
 import {
@@ -72,29 +72,21 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { GuestMenuView } from './components/GuestMenuView';
 import { CashierView } from './components/CashierView';
 import { AdminDashboardView } from './components/AdminDashboardView';
+import type { ExpenseFormPayload } from './components/ExpensesView';
 import { ReceiptModal } from './components/ReceiptModal';
 import { PasscodeModal } from './components/PasscodeModal';
 import type { DishFormPayload } from './components/DishEditorModal';
 import type { TableFormPayload } from './components/QrCodeHub';
-import { makeDishImageRef, setCachedDishImage } from './lib/imageUtils';
+import { extractDishImageId, isDishImageRef, makeDishImageRef, setCachedDishImage } from './lib/imageUtils';
 import {
   ACCESS_ROLE_LABELS,
   applySyncedRoleHashes,
   getRoleHashes,
   hashPasscode,
+  loadCashiers,
+  parseSyncedCashiers,
+  saveCashiers,
 } from './lib/passcodes';
-
-const HIDDEN_TABLES_KEY = 'tf_hidden_table_ids_v1';
-
-function loadHiddenTableIds(): string[] {
-  try {
-    if (typeof window === 'undefined') return [];
-    const raw = window.localStorage.getItem(HIDDEN_TABLES_KEY);
-    return raw ? (JSON.parse(raw) as string[]) : [];
-  } catch {
-    return [];
-  }
-}
 
 function makeOrderNumber(): string {
   return `#${Math.floor(1000 + Math.random() * 8999)}`;
@@ -110,19 +102,49 @@ function makeInvoiceNumber(): string {
 
 function getInitialUrlParams() {
   if (typeof window === 'undefined') {
-    return { isMenuLink: false, tableId: null, tableName: null };
+    return {
+      isMenuLink: false,
+      isStaffLink: false,
+      tableId: null as string | null,
+      tableName: null as string | null,
+    };
   }
+  const pathname = window.location.pathname.toLowerCase();
   let search = window.location.search;
   if (!search && window.location.hash.includes('?')) {
     search = window.location.hash.slice(window.location.hash.indexOf('?'));
   }
   const params = new URLSearchParams(search);
-  const isMenuLink = params.get('menu') === '1' || params.has('table');
-  const tableId = params.get('table');
+  const hashLower = window.location.hash.toLowerCase();
+  const tableId = params.get('table') || params.get('t');
+  const tableName = params.get('name');
+  const isStaffPath =
+    pathname === '/admin' ||
+    pathname.startsWith('/admin/') ||
+    pathname === '/caisse' ||
+    pathname === '/staff' ||
+    pathname === '/equipe' ||
+    hashLower.startsWith('#/admin') ||
+    hashLower.startsWith('#/caisse') ||
+    hashLower.startsWith('#/staff');
+  const isStaffLink =
+    isStaffPath ||
+    params.has('admin') ||
+    params.has('caisse') ||
+    params.has('staff') ||
+    params.has('equipe') ||
+    params.has('pin');
+  const isMenuPath = pathname === '/menu' || pathname.startsWith('/menu/') || hashLower.startsWith('#/menu');
   return {
-    isMenuLink,
+    isMenuLink:
+      !isStaffLink &&
+      (isMenuPath ||
+        params.get('menu') === '1' ||
+        params.get('menu') === 'true' ||
+        Boolean(tableId)),
+    isStaffLink,
     tableId,
-    tableName: params.get('name'),
+    tableName,
   };
 }
 
@@ -130,25 +152,28 @@ function RestaurantApp() {
   const urlInit = useMemo(() => getInitialUrlParams(), []);
 
   const [staffRole, setStaffRole] = useState<AccessRole | null>(null);
-  const [showPasscodeModal, setShowPasscodeModal] = useState(false);
-  const [hiddenTableIds, setHiddenTableIds] = useState<string[]>(() => loadHiddenTableIds());
+  const [activeCashierName, setActiveCashierName] = useState<string | null>(null);
+  const [showPasscodeModal, setShowPasscodeModal] = useState(urlInit.isStaffLink);
+  const staffTapRef = useRef<{ count: number; timer: number | null }>({ count: 0, timer: null });
 
   const staffUnlocked = staffRole !== null;
   const [view, setView] = useState<AppView>(urlInit.isMenuLink ? 'menu' : 'cashier');
   const [adminTab, setAdminTab] = useState<AdminTab>('orders');
+  const [isQrEntry, setIsQrEntry] = useState<boolean>(urlInit.isMenuLink);
   const [guestTableId, setGuestTableId] = useState<string | null>(urlInit.tableId);
   const [guestTableName, setGuestTableName] = useState<string | null>(urlInit.tableName);
   const [categories, setCategories] = useState<CategoryItem[]>(() => loadCategories());
-  const [dishCategoryLabels, setDishCategoryLabels] = useState<Record<string, string>>(() =>
-    loadDishCategoryLabels()
-  );
+  const [cashiers, setCashiers] = useState<CashierAccount[]>(() => loadCashiers());
 
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [tables, setTables] = useState<DiningTable[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
   const [settings, setSettings] = useState<RestaurantSettings>(DEFAULT_SETTINGS);
   const [dataLoaded, setDataLoaded] = useState(false);
+  const [menuError, setMenuError] = useState<string | null>(null);
+  const [menuRetryTick, setMenuRetryTick] = useState(0);
   const [receiptView, setReceiptView] = useState<{ invoice: Invoice; order?: Order } | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -160,13 +185,21 @@ function RestaurantApp() {
     count: number;
   } | null>(null);
   const [waiterCallAlert, setWaiterCallAlert] = useState<DiningTable | null>(null);
-  const [cloudConfigSynced, setCloudConfigSynced] = useState(false);
+
   const soundEnabledRef = useRef(true);
   soundEnabledRef.current = soundEnabled;
   const currencyRef = useRef(settings.currency || 'XOF');
   currencyRef.current = settings.currency || 'XOF';
   const staffUnlockedRef = useRef(false);
   staffUnlockedRef.current = staffUnlocked;
+  const categoriesRef = useRef<CategoryItem[]>(categories);
+  categoriesRef.current = categories;
+  const cashiersRef = useRef<CashierAccount[]>(cashiers);
+  cashiersRef.current = cashiers;
+  const menuErrorRef = useRef<string | null>(null);
+  menuErrorRef.current = menuError;
+  const syncErrorRef = useRef<string | null>(null);
+  syncErrorRef.current = syncError;
 
   const isOnline = useOnlineStatus();
   const knownOrderIdsRef = useRef<Set<string>>(new Set());
@@ -175,15 +208,46 @@ function RestaurantApp() {
   const tablesHydratedRef = useRef(false);
 
   useEffect(() => {
-    testConnection();
+    void testConnection();
+    const wakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        void reconnectFirestore();
+        if (menuErrorRef.current || syncErrorRef.current) {
+          setMenuRetryTick((t) => t + 1);
+        }
+      }
+    };
     const handleOnline = () => {
       void reconnectFirestore();
+      if (menuErrorRef.current || syncErrorRef.current) {
+        setMenuRetryTick((t) => t + 1);
+      }
+    };
+    const syncFromUrl = () => {
+      const next = getInitialUrlParams();
+      setIsQrEntry(next.isMenuLink);
+      if (next.isStaffLink && !staffUnlockedRef.current) {
+        setShowPasscodeModal(true);
+      } else if (next.isMenuLink) {
+        setGuestTableId(next.tableId);
+        setGuestTableName(next.tableName);
+        setView('menu');
+      }
     };
     window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
+    window.addEventListener('focus', handleOnline);
+    window.addEventListener('popstate', syncFromUrl);
+    window.addEventListener('hashchange', syncFromUrl);
+    document.addEventListener('visibilitychange', wakeSync);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleOnline);
+      window.removeEventListener('popstate', syncFromUrl);
+      window.removeEventListener('hashchange', syncFromUrl);
+      document.removeEventListener('visibilitychange', wakeSync);
+    };
   }, []);
 
-  // Unlock audio context on first tap/click so incoming order bells always ring
   useEffect(() => {
     if (!staffUnlocked) return;
     const handleUnlock = () => unlockOrderAlertAudio();
@@ -191,7 +255,6 @@ function RestaurantApp() {
     return () => window.removeEventListener('pointerdown', handleUnlock);
   }, [staffUnlocked]);
 
-  // Update browser tab title when pending orders exist for staff
   useEffect(() => {
     if (typeof document === 'undefined') return;
     if (!staffUnlocked) {
@@ -202,37 +265,43 @@ function RestaurantApp() {
       ['new', 'preparing', 'ready', 'served'].includes(o.status)
     ).length;
     document.title =
-      pending > 0
-        ? `(${pending}) Nouvelle commande — ${settings.restaurantName}`
-        : settings.restaurantName;
+      pending > 0 ? `(${pending}) ${settings.restaurantName}` : settings.restaurantName;
   }, [orders, staffUnlocked, settings.restaurantName]);
 
   const isAdmin = staffRole === 'admin';
-  const visibleTables = useMemo(
-    () => tables.filter((t) => !hiddenTableIds.includes(t.id)),
-    [tables, hiddenTableIds]
-  );
   const syncedCategories = useMemo(
-    () => mergeCategoriesFromMenuItems(categories, menuItems, dishCategoryLabels),
-    [categories, menuItems, dishCategoryLabels]
+    () => mergeCategoriesFromMenuItems(categories, menuItems),
+    [categories, menuItems]
   );
 
   useEffect(() => {
     const unsubs: Array<() => void> = [];
-    const menuQuery = isAdmin
-      ? query(collection(db, 'menuItems'), where('available', 'in', [true, false]), limit(120))
-      : query(collection(db, 'menuItems'), where('available', '==', true), limit(120));
+    const menuQuery = staffUnlocked
+      ? query(collection(db, 'menuItems'), where('available', 'in', [true, false]), limit(150))
+      : query(collection(db, 'menuItems'), where('available', '==', true), limit(150));
 
+    setMenuError(null);
     unsubs.push(
       onSnapshot(
         menuQuery,
         (snap) => {
           setMenuItems(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MenuItem, 'id'>) })));
+          setMenuError(null);
           setDataLoaded(true);
         },
         (err) => {
           console.warn('Menu listener error:', err.message);
-          setDataLoaded(true);
+          // Fallback one-time read in case real-time stream is blocked on a mobile network
+          getDocs(menuQuery)
+            .then((snap) => {
+              setMenuItems(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<MenuItem, 'id'>) })));
+              setMenuError(null);
+              setDataLoaded(true);
+            })
+            .catch(() => {
+              setMenuError('Impossible de charger la carte. Vérifiez la connexion.');
+              setDataLoaded(true);
+            });
         }
       )
     );
@@ -248,13 +317,8 @@ function RestaurantApp() {
               (t) => t.status === 'bill' && !knownBillTableIdsRef.current.has(t.id)
             );
             if (newCall) {
-              if (soundEnabledRef.current) {
-                playOrderAlertChime();
-              }
-              sendOrderPushNotification(
-                'Appel serveur',
-                `${newCall.name} demande un serveur.`
-              );
+              if (soundEnabledRef.current) playOrderAlertChime();
+              sendOrderPushNotification('Appel serveur', `${newCall.name} demande un serveur.`);
               setWaiterCallAlert(newCall);
             }
           }
@@ -272,11 +336,11 @@ function RestaurantApp() {
         (snap) => {
           if (snap.exists()) {
             const raw = snap.data() as RestaurantSettings;
-            const isLegacySeedAddress = raw.address === '14 rue des Oliviers, Lyon';
             setSettings({
               ...DEFAULT_SETTINGS,
               ...raw,
-              address: isLegacySeedAddress ? '' : raw.address || '',
+              address: raw.address || '',
+              wifiName: raw.wifiName || '',
               currency: raw.currency || 'XOF',
             });
           }
@@ -285,7 +349,6 @@ function RestaurantApp() {
       )
     );
 
-    // Optional multi-device sync doc (active once updated Firestore rules are deployed)
     unsubs.push(
       onSnapshot(
         doc(db, 'settings', 'app_config'),
@@ -293,10 +356,10 @@ function RestaurantApp() {
           if (!snap.exists()) return;
           const raw = snap.data() as {
             categoriesJson?: string;
+            cashiersJson?: string;
             adminPinHash?: string;
             cashierPinHash?: string;
           };
-          setCloudConfigSynced(true);
           if (raw.categoriesJson) {
             try {
               const parsed = JSON.parse(raw.categoriesJson) as CategoryItem[];
@@ -308,6 +371,13 @@ function RestaurantApp() {
               // ignore malformed json
             }
           }
+          if (raw.cashiersJson !== undefined) {
+            const parsedCashiers = parseSyncedCashiers(raw.cashiersJson);
+            if (parsedCashiers !== null) {
+              setCashiers(parsedCashiers);
+              saveCashiers(parsedCashiers);
+            }
+          }
           if (raw.adminPinHash || raw.cashierPinHash) {
             applySyncedRoleHashes({
               adminPinHash: raw.adminPinHash,
@@ -315,19 +385,18 @@ function RestaurantApp() {
             });
           }
         },
-        () => {
-          setCloudConfigSynced(false);
-        }
+        () => {}
       )
     );
 
     return () => unsubs.forEach((u) => u());
-  }, [isAdmin]);
+  }, [staffUnlocked, menuRetryTick]);
 
   useEffect(() => {
     if (!staffUnlocked) {
       setOrders([]);
       setInvoices([]);
+      setExpenses([]);
       setSyncError(null);
       setNewOrderAlert(null);
       ordersHydratedRef.current = false;
@@ -349,8 +418,8 @@ function RestaurantApp() {
       );
       setSyncError(
         path === 'orders'
-          ? 'Impossible de lire les commandes en direct (permissions Firestore insuffisantes).'
-          : 'Impossible de lire les reçus en direct (permissions Firestore insuffisantes).'
+          ? 'Synchronisation des commandes interrompue.'
+          : 'Synchronisation des reçus interrompue.'
       );
     };
 
@@ -362,7 +431,12 @@ function RestaurantApp() {
           limit(160)
         ),
         (snap) => {
-          const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
+          const list = snap.docs.map((d) => {
+            const raw = d.data() as Omit<Order, 'id'>;
+            const createdAt = raw.createdAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+            const updatedAt = raw.updatedAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+            return { id: d.id, ...raw, createdAt, updatedAt };
+          });
           if (ordersHydratedRef.current) {
             const freshNewOrders = list.filter(
               (o) =>
@@ -373,9 +447,7 @@ function RestaurantApp() {
             if (freshNewOrders.length > 0) {
               const latest = freshNewOrders[0];
               const tableLabel = latest.tableName || latest.deliveryPlace || 'Table';
-              if (soundEnabledRef.current) {
-                playOrderAlertChime();
-              }
+              if (soundEnabledRef.current) playOrderAlertChime();
               sendOrderPushNotification(
                 `Nouvelle commande ${latest.orderNumber}`,
                 `${tableLabel} · ${formatMoney(latest.total, currencyRef.current)}`
@@ -400,47 +472,64 @@ function RestaurantApp() {
 
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'invoices'), where('total', '>=', 0), limit(140)),
+        query(collection(db, 'invoices'), where('total', '>=', 0), limit(160)),
         (snap) => {
           const list = snap.docs.map((d) => {
             const raw = d.data() as Omit<Invoice, 'id'>;
             const issuedAt = raw.issuedAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
             return { id: d.id, ...raw, issuedAt };
           });
-          list.sort((a, b) => {
-            const getMs = (val: unknown) => {
-              if (!val) return 0;
-              if (val instanceof Date) return val.getTime();
-              const maybe = val as { toMillis?: () => number };
-              return typeof maybe.toMillis === 'function' ? maybe.toMillis() : 0;
-            };
-            return getMs(b.issuedAt) - getMs(a.issuedAt);
-          });
+          list.sort((a, b) => (toDateOrNull(b.issuedAt)?.getTime() || 0) - (toDateOrNull(a.issuedAt)?.getTime() || 0));
           setInvoices(list);
         },
         (err) => logListenerError(err, 'invoices')
       )
     );
 
+    if (isAdmin) {
+      unsubscribers.push(
+        onSnapshot(
+          query(collection(db, 'expenses'), where('amount', '>=', 0), limit(300)),
+          (snap) => {
+            const list = snap.docs.map((d) => {
+              const raw = d.data() as Omit<Expense, 'id'>;
+              const createdAt = raw.createdAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+              const updatedAt = raw.updatedAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+              return { id: d.id, ...raw, createdAt, updatedAt };
+            });
+            setExpenses(list);
+          },
+          (err) => console.warn('Expenses listener error:', err.message)
+        )
+      );
+    } else {
+      setExpenses([]);
+    }
+
     return () => unsubscribers.forEach((u) => u());
-  }, [staffUnlocked]);
+  }, [staffUnlocked, isAdmin, menuRetryTick]);
 
   const persistAppConfig = async (patch: {
     categories?: CategoryItem[];
+    cashiers?: CashierAccount[];
     adminPinHash?: string;
     cashierPinHash?: string;
   }): Promise<boolean> => {
     try {
       const hashes = getRoleHashes();
-      await setDoc(doc(db, 'settings', 'app_config'), {
-        categoriesJson: JSON.stringify(patch.categories || categories),
-        adminPinHash: patch.adminPinHash || hashes.admin,
-        cashierPinHash: patch.cashierPinHash || hashes.cashier,
-        updatedAt: serverTimestamp(),
-      });
-      setCloudConfigSynced(true);
+      await commitOfflineSafe(
+        setDoc(doc(db, 'settings', 'app_config'), {
+          categoriesJson: JSON.stringify(patch.categories || categoriesRef.current),
+          cashiersJson: JSON.stringify(patch.cashiers ?? cashiersRef.current),
+          adminPinHash: patch.adminPinHash || hashes.admin,
+          cashierPinHash: patch.cashierPinHash || hashes.cashier,
+          updatedAt: serverTimestamp(),
+        })
+      );
       return true;
-    } catch {
+    } catch (err) {
+      console.warn('App config sync error:', err);
+      setSyncError('Synchronisation de la configuration interrompue.');
       return false;
     }
   };
@@ -452,43 +541,117 @@ function RestaurantApp() {
     );
   };
 
+  const handleAddCashier = async (
+    name: string,
+    pin: string
+  ): Promise<{ ok: boolean; synced?: boolean; error?: string }> => {
+    const cleanName = name.trim().slice(0, 60);
+    const cleanPin = pin.trim();
+    if (!cleanName) return { ok: false, error: 'Nom requis.' };
+    if (!/^\d{5}$/.test(cleanPin)) return { ok: false, error: '5 chiffres requis pour le PIN.' };
+
+    const digest = hashPasscode(cleanPin);
+    if (digest === getRoleHashes().admin) {
+      return { ok: false, error: 'Ce PIN est déjà utilisé par l’Admin.' };
+    }
+    const current = cashiersRef.current;
+    if (current.some((c) => c.pinHash.toLowerCase() === digest)) {
+      return { ok: false, error: 'Ce PIN est déjà attribué à un autre caissier.' };
+    }
+
+    const next: CashierAccount[] = [
+      ...current,
+      {
+        id: `cashier_${Date.now()}_${Math.floor(Math.random() * 999)}`,
+        name: cleanName,
+        pinHash: digest,
+        active: true,
+      },
+    ];
+    cashiersRef.current = next;
+    setCashiers(next);
+    saveCashiers(next);
+    const synced = await persistAppConfig({ cashiers: next });
+    return { ok: true, synced };
+  };
+
+  const handleUpdateCashier = async (
+    id: string,
+    patch: { name?: string; pin?: string; active?: boolean }
+  ): Promise<{ ok: boolean; synced?: boolean; error?: string }> => {
+    const current = cashiersRef.current;
+    const target = current.find((c) => c.id === id);
+    if (!target) return { ok: false, error: 'Caissier introuvable.' };
+
+    const cleanName = patch.name !== undefined ? patch.name.trim().slice(0, 60) : target.name;
+    if (!cleanName) return { ok: false, error: 'Nom requis.' };
+
+    let nextPinHash = target.pinHash;
+    if (patch.pin !== undefined && patch.pin.trim() !== '') {
+      const cleanPin = patch.pin.trim();
+      if (!/^\d{5}$/.test(cleanPin)) return { ok: false, error: '5 chiffres requis pour le PIN.' };
+      const digest = hashPasscode(cleanPin);
+      if (digest === getRoleHashes().admin) {
+        return { ok: false, error: 'Ce PIN est déjà utilisé par l’Admin.' };
+      }
+      if (current.some((c) => c.id !== id && c.pinHash.toLowerCase() === digest)) {
+        return { ok: false, error: 'Ce PIN est déjà attribué à un autre caissier.' };
+      }
+      nextPinHash = digest;
+    }
+
+    const next = current.map((c) =>
+      c.id === id
+        ? {
+            ...c,
+            name: cleanName,
+            pinHash: nextPinHash,
+            active: patch.active !== undefined ? patch.active : c.active,
+          }
+        : c
+    );
+    cashiersRef.current = next;
+    setCashiers(next);
+    saveCashiers(next);
+    const synced = await persistAppConfig({ cashiers: next });
+    return { ok: true, synced };
+  };
+
+  const handleDeleteCashier = async (
+    id: string
+  ): Promise<{ ok: boolean; synced?: boolean; error?: string }> => {
+    const next = cashiersRef.current.filter((c) => c.id !== id);
+    cashiersRef.current = next;
+    setCashiers(next);
+    saveCashiers(next);
+    const synced = await persistAppConfig({ cashiers: next });
+    return { ok: true, synced };
+  };
+
   const handleAddCategory = (cat: CategoryItem) => {
-    setCategories((prev) => {
-      if (prev.some((c) => c.label.toLowerCase() === cat.label.toLowerCase())) return prev;
-      const next = [...prev, cat];
-      saveCategories(next);
-      void persistAppConfig({ categories: next });
-      return next;
-    });
+    const current = categoriesRef.current;
+    if (current.some((c) => c.label.toLowerCase() === cat.label.toLowerCase())) return;
+    const next = [...current, cat];
+    categoriesRef.current = next;
+    setCategories(next);
+    saveCategories(next);
+    void persistAppConfig({ categories: next });
   };
 
   const handleRenameCategory = (cat: CategoryItem, newLabel: string, newBase: BaseMenuCategory) => {
     const clean = newLabel.trim().slice(0, 40);
     if (!clean) return;
-    setCategories((prev) => {
-      const next = prev.map((c) =>
-        c.id === cat.id ? { ...c, label: clean, baseCategory: newBase } : c
-      );
-      saveCategories(next);
-      void persistAppConfig({ categories: next });
-      return next;
-    });
+    const next = categoriesRef.current.map((c) =>
+      c.id === cat.id ? { ...c, label: clean, baseCategory: newBase } : c
+    );
+    categoriesRef.current = next;
+    setCategories(next);
+    saveCategories(next);
+    void persistAppConfig({ categories: next });
 
     const affectedItems = menuItems.filter(
-      (item) =>
-        getDishDisplayCategory(item, dishCategoryLabels).toLowerCase() ===
-        cat.label.toLowerCase()
+      (item) => (item.category || '').toLowerCase() === cat.label.toLowerCase()
     );
-
-    setDishCategoryLabels((prev) => {
-      const next = { ...prev };
-      affectedItems.forEach((item) => {
-        next[item.id] = clean;
-        saveDishCategoryLabel(item.id, clean);
-      });
-      return next;
-    });
-
     if (affectedItems.length > 0) {
       const batch = writeBatch(db);
       affectedItems.forEach((item) => {
@@ -497,51 +660,61 @@ function RestaurantApp() {
           updatedAt: serverTimestamp(),
         });
       });
-      void batch.commit().catch((err) => {
+      void commitOfflineSafe(batch.commit()).catch((err) => {
         console.warn('Category rename sync warning:', err);
       });
     }
   };
 
   const handleDeleteCategory = (cat: CategoryItem) => {
-    setCategories((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((c) => c.id !== cat.id);
-      saveCategories(next);
-      void persistAppConfig({ categories: next });
-      return next;
-    });
+    const current = categoriesRef.current;
+    if (current.length <= 1) return;
+    const next = current.filter((c) => c.id !== cat.id);
+    categoriesRef.current = next;
+    setCategories(next);
+    saveCategories(next);
+    void persistAppConfig({ categories: next });
   };
 
   const handleGuestOrderSubmit = async (payload: {
-    mode: 'dinein' | 'delivery';
     table?: DiningTable;
     fallbackTableId?: string | null;
     fallbackTableName?: string | null;
-    deliveryPlace: string;
     customerName: string;
     items: OrderItem[];
     paymentMethod: PaidMethod;
     notes: string;
   }): Promise<{ orderId: string; orderNumber: string } | null> => {
-    const orderId = `ord_${Date.now()}_${Math.floor(Math.random() * 999)}`;
+    const orderId = sanitizeId(`ord_${Date.now()}_${Math.floor(Math.random() * 999)}`);
     const orderNumber = makeOrderNumber();
-    const subtotal = payload.items.reduce((s, i) => s + i.price * i.quantity, 0);
-    const taxRate = settings.taxRate / 100;
+    const safeItems = payload.items.slice(0, 30).map((it) => ({
+      menuItemId: sanitizeId(it.menuItemId),
+      name: String(it.name || '').slice(0, 80),
+      price: Math.max(0, Number(it.price) || 0),
+      quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
+    }));
+    if (safeItems.length === 0) {
+      throw new Error('Votre panier est vide.');
+    }
+
+    const subtotal = safeItems.reduce((s, i) => s + i.price * i.quantity, 0);
+    const safeTaxRate = Number.isFinite(settings.taxRate) ? settings.taxRate : 0;
+    const taxRate = safeTaxRate / 100;
     const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
     const total = Number(Math.max(0, subtotal).toFixed(2));
-    const resolvedTableId = payload.table?.id || payload.fallbackTableId || undefined;
-    const resolvedTableName = payload.table?.name || payload.fallbackTableName || undefined;
+    const rawTableId = payload.table?.id || payload.fallbackTableId || '';
+    const resolvedTableId = rawTableId ? sanitizeId(rawTableId) : undefined;
+    const resolvedTableName = (payload.table?.name || payload.fallbackTableName || '').trim() || undefined;
     const source: OrderSource = resolvedTableId || resolvedTableName ? 'table' : 'kiosk';
 
     const newOrderDoc = {
       orderNumber,
       source,
-      ...(resolvedTableId ? { tableId: resolvedTableId.slice(0, 128) } : {}),
+      ...(resolvedTableId ? { tableId: resolvedTableId } : {}),
       ...(resolvedTableName ? { tableName: resolvedTableName.slice(0, 40) } : {}),
       ...(payload.customerName ? { customerName: payload.customerName.slice(0, 80) } : {}),
       status: 'new' as OrderStatus,
-      items: payload.items.slice(0, 30),
+      items: safeItems,
       subtotal: Number(subtotal.toFixed(2)),
       taxAmount,
       discount: 0,
@@ -554,36 +727,70 @@ function RestaurantApp() {
     };
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'orders', orderId), newOrderDoc);
+      // Create the order document first so table/stock rules never block a guest order from reaching the cashier
+      await commitOfflineSafe(setDoc(doc(db, 'orders', orderId), newOrderDoc));
+    } catch (error) {
+      console.error('Guest order submit failed:', error);
+      throw new Error("Impossible d'envoyer la commande. Réessayez.");
+    }
 
+    // Best-effort table occupancy + stock updates
+    try {
+      const sideBatch = writeBatch(db);
+      let hasSideWrite = false;
       if (payload.table) {
-        batch.update(doc(db, 'diningTables', payload.table.id), {
+        sideBatch.update(doc(db, 'diningTables', payload.table.id), {
           status: 'occupied',
           currentOrderId: orderId,
           updatedAt: serverTimestamp(),
         });
+        hasSideWrite = true;
       }
-
-      payload.items.forEach((it) => {
-        const menuDoc = menuItems.find((m) => m.id === it.menuItemId);
+      const stockDeltaByItem = new Map<string, number>();
+      safeItems.forEach((it) => {
+        stockDeltaByItem.set(it.menuItemId, (stockDeltaByItem.get(it.menuItemId) || 0) + it.quantity);
+      });
+      stockDeltaByItem.forEach((qty, menuItemId) => {
+        const menuDoc = menuItems.find((m) => m.id === menuItemId);
         if (menuDoc) {
-          const nextStock = Math.max(0, menuDoc.stock - it.quantity);
-          batch.update(doc(db, 'menuItems', menuDoc.id), {
+          const nextStock = Math.max(0, menuDoc.stock - qty);
+          sideBatch.update(doc(db, 'menuItems', menuDoc.id), {
             stock: nextStock,
             available: nextStock > 0 ? menuDoc.available : false,
             updatedAt: serverTimestamp(),
           });
+          hasSideWrite = true;
         }
       });
+      if (hasSideWrite) {
+        await commitOfflineSafe(sideBatch.commit());
+      }
+    } catch (sideErr) {
+      console.warn('Guest order post-update skipped:', sideErr);
+    }
 
-      await batch.commit();
-      return { orderId, orderNumber };
-    } catch (error) {
-      console.error('Guest order submit failed:', error);
-      throw new Error(
-        "Impossible d'envoyer la commande pour le moment. Réessayez dans un instant."
+    return { orderId, orderNumber };
+  };
+
+  const handleAcceptOrder = async (order: Order): Promise<void> => {
+    if (!staffUnlocked) return;
+    if (order.status !== 'new') return;
+    const previousOrder = order;
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === order.id ? { ...o, status: 'preparing', updatedAt: new Date() } : o
+      )
+    );
+    try {
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'orders', order.id), {
+          status: 'preparing',
+          updatedAt: serverTimestamp(),
+        })
       );
+    } catch (error) {
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? previousOrder : o)));
+      handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
     }
   };
 
@@ -593,8 +800,14 @@ function RestaurantApp() {
     method: PaidMethod
   ): Promise<Invoice | null> => {
     if (!staffUnlocked) return null;
-    const invoiceId = `inv_${Date.now()}_${Math.floor(Math.random() * 999)}`;
+    // Deterministic invoice ID prevents duplicate billing when two devices tap simultaneously
+    const invoiceId = sanitizeId(`inv_${order.id}`);
     const invoiceNumber = makeInvoiceNumber();
+
+    const safeSubtotal = Number.isFinite(Number(order.subtotal)) ? Math.max(0, Number(order.subtotal)) : 0;
+    const safeTaxAmount = Number.isFinite(Number(order.taxAmount)) ? Math.max(0, Number(order.taxAmount)) : 0;
+    const safeDiscount = Number.isFinite(Number(order.discount)) ? Math.max(0, Number(order.discount)) : 0;
+    const safeTotal = Number.isFinite(Number(order.total)) ? Math.max(0, Number(order.total)) : 0;
 
     const invoicePayload = {
       invoiceNumber,
@@ -603,19 +816,18 @@ function RestaurantApp() {
       ...(order.deliveryPlace || order.tableName
         ? { tableName: (order.deliveryPlace || order.tableName || '').slice(0, 40) }
         : {}),
-      subtotal: order.subtotal,
-      taxAmount: order.taxAmount,
-      discount: order.discount,
-      total: order.total,
+      subtotal: safeSubtotal,
+      taxAmount: safeTaxAmount,
+      discount: safeDiscount,
+      total: safeTotal,
       paymentMethod: method,
-      issuedBy: 'staff-passcode',
+      issuedBy: activeCashierName ? `cashier:${activeCashierName}`.slice(0, 128) : 'staff-passcode',
       issuedAt: serverTimestamp(),
     };
 
     const localInvoice: Invoice = { id: invoiceId, ...invoicePayload, issuedAt: new Date() };
     const previousOrder = order;
 
-    // Immediately move order out of active list and prepend to history
     setOrders((prev) =>
       prev.map((o) =>
         o.id === order.id
@@ -640,8 +852,8 @@ function RestaurantApp() {
       batch.update(doc(db, 'orders', order.id), {
         status: 'paid',
         paymentMethod: method,
-        discount: order.discount,
-        total: order.total,
+        discount: safeDiscount,
+        total: safeTotal,
         updatedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'invoices', invoiceId), invoicePayload);
@@ -652,18 +864,13 @@ function RestaurantApp() {
           updatedAt: serverTimestamp(),
         });
       }
-      await batch.commit();
+      await commitOfflineSafe(batch.commit());
       return localInvoice;
     } catch (error) {
-      // Revert optimistic move if Firestore rejects the write
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? previousOrder : o))
-      );
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? previousOrder : o)));
       setInvoices((prev) => prev.filter((inv) => inv.id !== invoiceId));
       if (table) {
-        setTables((prev) =>
-          prev.map((t) => (t.id === table.id ? table : t))
-        );
+        setTables((prev) => prev.map((t) => (t.id === table.id ? table : t)));
       }
       handleFirestoreError(error, OperationType.WRITE, `invoices/${invoiceId}`);
     }
@@ -693,31 +900,188 @@ function RestaurantApp() {
           });
         }
       }
+      const restoreByItem = new Map<string, number>();
       order.items.forEach((it) => {
-        const menuDoc = menuItems.find((m) => m.id === it.menuItemId);
-        if (menuDoc) {
+        restoreByItem.set(it.menuItemId, (restoreByItem.get(it.menuItemId) || 0) + (Number(it.quantity) || 0));
+      });
+      restoreByItem.forEach((qty, menuItemId) => {
+        const menuDoc = menuItems.find((m) => m.id === menuItemId);
+        if (menuDoc && qty > 0) {
           batch.update(doc(db, 'menuItems', menuDoc.id), {
-            stock: menuDoc.stock + it.quantity,
+            stock: menuDoc.stock + qty,
             available: true,
             updatedAt: serverTimestamp(),
           });
         }
       });
-      await batch.commit();
+      await commitOfflineSafe(batch.commit());
     } catch (error) {
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? previousOrder : o))
-      );
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? previousOrder : o)));
       handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+    }
+  };
+
+  const handleDeleteInvoice = async (invoice: Invoice): Promise<void> => {
+    if (!isAdmin) return;
+    const prevInvoices = invoices;
+    const prevOrders = orders;
+    const linkedOrder = orders.find(
+      (o) => o.id === invoice.orderId && (o.status === 'paid' || o.status === 'cancelled')
+    );
+
+    setInvoices((prev) => prev.filter((inv) => inv.id !== invoice.id));
+    if (linkedOrder) {
+      setOrders((prev) => prev.filter((o) => o.id !== linkedOrder.id));
+    }
+    if (receiptView?.invoice.id === invoice.id) {
+      setReceiptView(null);
+    }
+
+    try {
+      await commitOfflineSafe(deleteDoc(doc(db, 'invoices', invoice.id)));
+    } catch (error) {
+      setInvoices(prevInvoices);
+      setOrders(prevOrders);
+      handleFirestoreError(error, OperationType.DELETE, `invoices/${invoice.id}`);
+    }
+
+    // Best-effort cleanup of the linked finalized order doc so it doesn't linger in Rapport Z
+    if (linkedOrder) {
+      try {
+        await commitOfflineSafe(deleteDoc(doc(db, 'orders', linkedOrder.id)));
+      } catch (err) {
+        console.warn('Linked order cleanup skipped:', err);
+      }
+    }
+  };
+
+  const handleClearSalesHistory = async (): Promise<number> => {
+    if (!isAdmin) return 0;
+    const prevInvoices = invoices;
+    const prevOrders = orders;
+
+    try {
+      const [invSnap, ordSnap] = await Promise.all([
+        getDocs(query(collection(db, 'invoices'), where('total', '>=', 0), limit(400))),
+        getDocs(
+          query(
+            collection(db, 'orders'),
+            where('status', 'in', ['paid', 'cancelled']),
+            limit(400)
+          )
+        ),
+      ]);
+
+      const refsToDelete = [
+        ...invSnap.docs.map((d) => d.ref),
+        ...ordSnap.docs.map((d) => d.ref),
+      ];
+
+      if (refsToDelete.length === 0) return 0;
+
+      const deletedInvIds = new Set(invSnap.docs.map((d) => d.id));
+      const deletedOrdIds = new Set(ordSnap.docs.map((d) => d.id));
+
+      setInvoices((prev) => prev.filter((inv) => !deletedInvIds.has(inv.id)));
+      setOrders((prev) => prev.filter((o) => !deletedOrdIds.has(o.id)));
+      setReceiptView(null);
+
+      // Chunk writes safely under Firestore's 500-op batch limit
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < refsToDelete.length; i += CHUNK_SIZE) {
+        const batch = writeBatch(db);
+        refsToDelete.slice(i, i + CHUNK_SIZE).forEach((ref) => batch.delete(ref));
+        await commitOfflineSafe(batch.commit());
+      }
+
+      return invSnap.docs.length;
+    } catch (error) {
+      setInvoices(prevInvoices);
+      setOrders(prevOrders);
+      handleFirestoreError(error, OperationType.DELETE, 'invoices');
+    }
+  };
+
+  const handleSaveExpense = async (payload: ExpenseFormPayload): Promise<void> => {
+    if (!isAdmin) return;
+    const isEdit = Boolean(payload.id);
+    const expenseId = payload.id ? sanitizeId(payload.id) : sanitizeId(`exp_${Date.now()}_${Math.floor(Math.random() * 999)}`);
+    const cleanLabel = payload.label.trim().slice(0, 80);
+    const cleanNote = payload.note.trim().slice(0, 240);
+
+    const prevExpenses = expenses;
+    if (isEdit) {
+      setExpenses((prev) =>
+        prev.map((e) =>
+          e.id === expenseId
+            ? { ...e, label: cleanLabel, category: payload.category, amount: payload.amount, date: payload.date, note: cleanNote, updatedAt: new Date() }
+            : e
+        )
+      );
+      try {
+        await commitOfflineSafe(
+          updateDoc(doc(db, 'expenses', expenseId), {
+            label: cleanLabel,
+            category: payload.category,
+            amount: payload.amount,
+            date: payload.date,
+            note: cleanNote,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      } catch (error) {
+        setExpenses(prevExpenses);
+        handleFirestoreError(error, OperationType.UPDATE, `expenses/${expenseId}`);
+      }
+      return;
+    }
+
+    const newExpenseDoc = {
+      label: cleanLabel,
+      category: payload.category,
+      amount: payload.amount,
+      date: payload.date,
+      note: cleanNote,
+      createdBy: 'admin',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const localExpense: Expense = {
+      id: expenseId,
+      ...newExpenseDoc,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    setExpenses((prev) => [localExpense, ...prev]);
+
+    try {
+      await commitOfflineSafe(setDoc(doc(db, 'expenses', expenseId), newExpenseDoc));
+    } catch (error) {
+      setExpenses(prevExpenses);
+      handleFirestoreError(error, OperationType.CREATE, `expenses/${expenseId}`);
+    }
+  };
+
+  const handleDeleteExpense = async (expense: Expense): Promise<void> => {
+    if (!isAdmin) return;
+    const prevExpenses = expenses;
+    setExpenses((prev) => prev.filter((e) => e.id !== expense.id));
+    try {
+      await commitOfflineSafe(deleteDoc(doc(db, 'expenses', expense.id)));
+    } catch (error) {
+      setExpenses(prevExpenses);
+      handleFirestoreError(error, OperationType.DELETE, `expenses/${expense.id}`);
     }
   };
 
   const handleCallWaiter = async (table: DiningTable): Promise<void> => {
     try {
-      await updateDoc(doc(db, 'diningTables', table.id), {
-        status: 'bill',
-        updatedAt: serverTimestamp(),
-      });
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'diningTables', table.id), {
+          status: 'bill',
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `diningTables/${table.id}`);
     }
@@ -730,10 +1094,12 @@ function RestaurantApp() {
         ['new', 'preparing', 'ready', 'served'].includes(o.status)
     );
     try {
-      await updateDoc(doc(db, 'diningTables', table.id), {
-        status: hasPending ? 'occupied' : 'free',
-        updatedAt: serverTimestamp(),
-      });
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'diningTables', table.id), {
+          status: hasPending ? 'occupied' : 'free',
+          updatedAt: serverTimestamp(),
+        })
+      );
       setWaiterCallAlert((prev) => (prev?.id === table.id ? null : prev));
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `diningTables/${table.id}`);
@@ -747,10 +1113,17 @@ function RestaurantApp() {
     paymentMethod: PaidMethod;
   }): Promise<{ invoice: Invoice; order: Order } | null> => {
     if (!staffUnlocked) return null;
-    const orderId = `ord_${Date.now()}_${Math.floor(Math.random() * 999)}`;
+    const orderId = sanitizeId(`ord_${Date.now()}_${Math.floor(Math.random() * 999)}`);
     const orderNumber = makeOrderNumber();
-    const subtotal = payload.items.reduce((s, i) => s + i.price * i.quantity, 0);
-    const taxRate = settings.taxRate / 100;
+    const safeItems = payload.items.slice(0, 30).map((it) => ({
+      menuItemId: sanitizeId(it.menuItemId),
+      name: String(it.name || '').slice(0, 80),
+      price: Math.max(0, Number(it.price) || 0),
+      quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
+    }));
+    const subtotal = safeItems.reduce((s, i) => s + i.price * i.quantity, 0);
+    const safeTaxRate = Number.isFinite(settings.taxRate) ? settings.taxRate : 0;
+    const taxRate = safeTaxRate / 100;
     const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
     const total = Number(Math.max(0, subtotal).toFixed(2));
 
@@ -760,7 +1133,7 @@ function RestaurantApp() {
       deliveryPlace: 'Comptoir',
       ...(payload.customerName ? { customerName: payload.customerName.slice(0, 80) } : {}),
       status: 'new' as OrderStatus,
-      items: payload.items.slice(0, 30),
+      items: safeItems,
       subtotal: Number(subtotal.toFixed(2)),
       taxAmount,
       discount: 0,
@@ -773,13 +1146,16 @@ function RestaurantApp() {
     };
 
     try {
-      // Step 1: create order as 'new' (matches Firestore allow create rule) & deduct stock
       const createBatch = writeBatch(db);
       createBatch.set(doc(db, 'orders', orderId), newOrderDoc);
-      payload.items.forEach((it) => {
-        const menuDoc = menuItems.find((m) => m.id === it.menuItemId);
+      const stockDeltaByItem = new Map<string, number>();
+      safeItems.forEach((it) => {
+        stockDeltaByItem.set(it.menuItemId, (stockDeltaByItem.get(it.menuItemId) || 0) + it.quantity);
+      });
+      stockDeltaByItem.forEach((qty, menuItemId) => {
+        const menuDoc = menuItems.find((m) => m.id === menuItemId);
         if (menuDoc) {
-          const nextStock = Math.max(0, menuDoc.stock - it.quantity);
+          const nextStock = Math.max(0, menuDoc.stock - qty);
           createBatch.update(doc(db, 'menuItems', menuDoc.id), {
             stock: nextStock,
             available: nextStock > 0 ? menuDoc.available : false,
@@ -787,58 +1163,55 @@ function RestaurantApp() {
           });
         }
       });
-      await createBatch.commit();
+      await commitOfflineSafe(createBatch.commit());
 
-      // Step 2: immediately mark paid and issue receipt invoice into caisse
       const orderObj: Order = {
         id: orderId,
         ...newOrderDoc,
         createdAt: new Date(),
         updatedAt: new Date(),
       };
-      const invoice = await handleMarkDeliveredAndPaid(
-        orderObj,
-        undefined,
-        payload.paymentMethod
-      );
-      if (!invoice) return null;
-      return {
-        invoice,
-        order: { ...orderObj, status: 'paid' },
-      };
+      const invoice = await handleMarkDeliveredAndPaid(orderObj, undefined, payload.paymentMethod);
+      if (!invoice) throw new Error("La vente n'a pas pu être finalisée.");
+      return { invoice, order: { ...orderObj, status: 'paid' } };
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
     }
   };
 
-  const handleAdjustStock = async (item: MenuItem, delta: number, _reason: string) => {
+  const handleAdjustStock = async (item: MenuItem, delta: number) => {
     if (!staffUnlocked) return;
     const nextStock = Math.max(0, item.stock + delta);
     try {
-      await updateDoc(doc(db, 'menuItems', item.id), {
-        stock: nextStock,
-        available: nextStock > 0 ? item.available : false,
-        updatedAt: serverTimestamp(),
-      });
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'menuItems', item.id), {
+          stock: nextStock,
+          available: nextStock > 0 ? item.available : false,
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `menuItems/${item.id}`);
     }
   };
 
   const handleToggleItemAvailable = async (item: MenuItem) => {
+    const nextAvailable = !item.available;
+    const nextStock = nextAvailable && item.stock <= 0 ? 1 : item.stock;
     try {
-      await updateDoc(doc(db, 'menuItems', item.id), {
-        available: !item.available,
-        updatedAt: serverTimestamp(),
-      });
+      await commitOfflineSafe(
+        updateDoc(doc(db, 'menuItems', item.id), {
+          available: nextAvailable,
+          stock: nextStock,
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `menuItems/${item.id}`);
     }
   };
 
-  const handleSaveMenuItem = async (
-    payload: DishFormPayload
-  ): Promise<{ localImageOnly?: boolean; categoryFallback?: boolean }> => {
+  const handleSaveMenuItem = async (payload: DishFormPayload): Promise<void> => {
     const itemId = payload.id ? sanitizeId(payload.id) : `dish_${Date.now()}`;
     const imageId = payload.uploadedImage ? sanitizeId(`img_${itemId}_${Date.now()}`) : null;
     let finalImageUrl = payload.imageUrl?.trim() || undefined;
@@ -849,46 +1222,33 @@ function RestaurantApp() {
     }
 
     const desiredCategory = payload.category.trim().slice(0, 40) || 'Plats';
-    const isCustomCategory = !isBaseMenuCategory(desiredCategory);
-    const baseCategory = getBaseCategoryForLabel(desiredCategory, categories);
-
-    const buildMenuDoc = (categoryValue: string): Record<string, unknown> => {
-      const docObj: Record<string, unknown> = {
-        name: payload.name.slice(0, 80),
-        category: categoryValue,
-        price: payload.price,
-        stock: payload.stock,
-        lowStockThreshold: payload.lowStockThreshold,
-        unit: payload.unit.slice(0, 20),
-        prepMinutes: payload.prepMinutes,
-        available: payload.available,
-        updatedAt: serverTimestamp(),
-      };
-      if (payload.description) {
-        docObj.description = payload.description.slice(0, 240);
-      }
-      if (finalImageUrl) {
-        docObj.imageUrl = finalImageUrl.slice(0, 500);
-      }
-      return docObj;
+    const docObj: Record<string, unknown> = {
+      name: payload.name.slice(0, 80),
+      category: desiredCategory,
+      price: payload.price,
+      stock: payload.stock,
+      lowStockThreshold: payload.lowStockThreshold,
+      unit: payload.unit.slice(0, 20),
+      prepMinutes: payload.prepMinutes,
+      available: payload.available,
+      updatedAt: serverTimestamp(),
     };
-
-    const recordCustomLabel = () => {
-      if (isCustomCategory) {
-        saveDishCategoryLabel(itemId, desiredCategory);
-        setDishCategoryLabels((prev) => ({ ...prev, [itemId]: desiredCategory }));
-      } else {
-        saveDishCategoryLabel(itemId, '');
-        setDishCategoryLabels((prev) => {
-          const next = { ...prev };
-          delete next[itemId];
-          return next;
-        });
-      }
-    };
+    if (payload.description) docObj.description = payload.description.slice(0, 240);
+    if (finalImageUrl) docObj.imageUrl = finalImageUrl.slice(0, 500);
 
     try {
       const batch = writeBatch(db);
+      const previousItem = payload.id ? menuItems.find((m) => m.id === itemId) : undefined;
+      if (
+        previousItem?.imageUrl &&
+        isDishImageRef(previousItem.imageUrl) &&
+        previousItem.imageUrl !== finalImageUrl
+      ) {
+        const oldImgId = extractDishImageId(previousItem.imageUrl);
+        if (oldImgId && oldImgId !== imageId) {
+          batch.delete(doc(db, 'menuImages', oldImgId));
+        }
+      }
       if (payload.uploadedImage && imageId) {
         batch.set(doc(db, 'menuImages', imageId), {
           dataUrl: payload.uploadedImage.dataUrl,
@@ -896,51 +1256,24 @@ function RestaurantApp() {
           updatedAt: serverTimestamp(),
         });
       }
-      batch.set(doc(db, 'menuItems', itemId), buildMenuDoc(desiredCategory));
-      await batch.commit();
-      recordCustomLabel();
-      return {};
+      batch.set(doc(db, 'menuItems', itemId), docObj);
+      await commitOfflineSafe(batch.commit());
     } catch (error) {
-      const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-      if (msg.includes('permission')) {
-        let localImageOnly = false;
-        let categoryFallback = false;
-        const safeCategory = isCustomCategory ? baseCategory : desiredCategory;
-        if (isCustomCategory) categoryFallback = true;
-        if (payload.uploadedImage && imageId) localImageOnly = true;
-
-        try {
-          await setDoc(doc(db, 'menuItems', itemId), buildMenuDoc(safeCategory));
-          recordCustomLabel();
-          return { localImageOnly, categoryFallback };
-        } catch (fallbackErr) {
-          if (payload.price > 10000) {
-            throw new Error(
-              'Les règles Firebase actuelles limitent le prix à 10 000. Déployez les règles Firestore mises à jour pour enregistrer des prix plus élevés en FCFA.'
-            );
-          }
-          handleFirestoreError(fallbackErr, OperationType.WRITE, `menuItems/${itemId}`);
-        }
-      }
       handleFirestoreError(error, OperationType.WRITE, `menuItems/${itemId}`);
     }
   };
 
-  const handleDeleteMenuItem = async (item: MenuItem): Promise<{ archivedOnly?: boolean }> => {
+  const handleDeleteMenuItem = async (item: MenuItem): Promise<void> => {
     try {
-      await deleteDoc(doc(db, 'menuItems', item.id));
-      return {};
-    } catch {
-      try {
-        await updateDoc(doc(db, 'menuItems', item.id), {
-          available: false,
-          stock: 0,
-          updatedAt: serverTimestamp(),
-        });
-        return { archivedOnly: true };
-      } catch (fallbackErr) {
-        handleFirestoreError(fallbackErr, OperationType.UPDATE, `menuItems/${item.id}`);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'menuItems', item.id));
+      if (item.imageUrl && isDishImageRef(item.imageUrl)) {
+        const oldImgId = extractDishImageId(item.imageUrl);
+        if (oldImgId) batch.delete(doc(db, 'menuImages', oldImgId));
       }
+      await commitOfflineSafe(batch.commit());
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `menuItems/${item.id}`);
     }
   };
 
@@ -948,53 +1281,46 @@ function RestaurantApp() {
     const id = payload.id ? sanitizeId(payload.id) : `table_${Date.now()}`;
     const existingTable = tables.find((t) => t.id === id);
     try {
-      await setDoc(doc(db, 'diningTables', id), {
-        number: payload.number,
-        name: payload.name.slice(0, 40),
-        zone: payload.zone,
-        seats: payload.seats,
-        status: existingTable?.status || 'free',
-        ...(existingTable?.currentOrderId ? { currentOrderId: existingTable.currentOrderId } : {}),
-        updatedAt: serverTimestamp(),
-      });
-      if (hiddenTableIds.includes(id)) {
-        const next = hiddenTableIds.filter((tid) => tid !== id);
-        setHiddenTableIds(next);
-        try {
-          window.localStorage.setItem(HIDDEN_TABLES_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-      }
+      await commitOfflineSafe(
+        setDoc(doc(db, 'diningTables', id), {
+          number: payload.number,
+          name: payload.name.slice(0, 40),
+          zone: payload.zone,
+          seats: payload.seats,
+          status: existingTable?.status || 'free',
+          ...(existingTable?.currentOrderId ? { currentOrderId: existingTable.currentOrderId } : {}),
+          updatedAt: serverTimestamp(),
+        })
+      );
       return id;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `diningTables/${id}`);
     }
   };
 
-  const handleDeleteTable = async (table: DiningTable): Promise<{ hiddenLocally?: boolean }> => {
+  const handleDeleteTable = async (table: DiningTable): Promise<void> => {
     try {
-      await deleteDoc(doc(db, 'diningTables', table.id));
-      return {};
-    } catch {
-      const next = [...new Set([...hiddenTableIds, table.id])];
-      setHiddenTableIds(next);
-      try {
-        window.localStorage.setItem(HIDDEN_TABLES_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return { hiddenLocally: true };
+      await commitOfflineSafe(deleteDoc(doc(db, 'diningTables', table.id)));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `diningTables/${table.id}`);
     }
   };
 
   const handleUpdateSettings = async (patch: Partial<RestaurantSettings>) => {
+    const merged = { ...settings, ...patch };
     try {
-      await setDoc(doc(db, 'settings', 'main'), {
-        ...settings,
-        ...patch,
-        updatedAt: serverTimestamp(),
-      });
+      await commitOfflineSafe(
+        setDoc(doc(db, 'settings', 'main'), {
+          restaurantName: (merged.restaurantName || 'Mon Restaurant').slice(0, 80),
+          address: (merged.address || '').slice(0, 160),
+          taxRate: Number.isFinite(merged.taxRate) ? merged.taxRate : 0,
+          currency: merged.currency || 'XOF',
+          wifiName: (merged.wifiName || '').slice(0, 60),
+          soundAlerts: Boolean(merged.soundAlerts),
+          pushAlerts: Boolean(merged.pushAlerts),
+          updatedAt: serverTimestamp(),
+        })
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'settings/main');
     }
@@ -1015,41 +1341,62 @@ function RestaurantApp() {
       <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
         <OfflineBanner />
 
-        <header className="no-print sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-[#E2E8F0]">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-            <button
-              type="button"
-              onClick={() => setView('menu')}
-              className="font-display text-xl sm:text-2xl font-semibold text-[#065F46] whitespace-nowrap shrink-0"
-            >
-              {settings.restaurantName}
-            </button>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <PWAInstallButton compact />
+        {!isQrEntry && (
+          <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0]">
+            <div className="max-w-7xl mx-auto px-2 sm:px-3 h-12 flex items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => setShowPasscodeModal(true)}
-                className="min-h-[38px] px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] transition-colors flex items-center gap-1.5 whitespace-nowrap shadow-sm"
+                onClick={() => {
+                  setView('menu');
+                  const state = staffTapRef.current;
+                  state.count += 1;
+                  if (state.timer !== null) window.clearTimeout(state.timer);
+                  if (state.count >= 5) {
+                    state.count = 0;
+                    state.timer = null;
+                    setShowPasscodeModal(true);
+                  } else {
+                    state.timer = window.setTimeout(() => {
+                      state.count = 0;
+                      state.timer = null;
+                    }, 1800);
+                  }
+                }}
+                className="font-display text-lg font-semibold text-[#065F46] whitespace-nowrap truncate select-none"
               >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Équipe</span>
+                {settings.restaurantName}
               </button>
-            </div>
-          </div>
-        </header>
 
-        <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <PWAInstallButton compact />
+                <button
+                  type="button"
+                  onClick={() => setShowPasscodeModal(true)}
+                  className="h-8 px-3 rounded-full border border-[#CBD5E1] bg-white hover:border-[#059669] text-[#1E293B] text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Lock className="w-3.5 h-3.5 text-[#059669]" />
+                  <span>Équipe</span>
+                </button>
+              </div>
+            </div>
+          </header>
+        )}
+
+        <main className={`flex-1 max-w-7xl w-full mx-auto px-2 sm:px-3 py-2 ${isQrEntry ? 'pt-safe' : ''}`}>
           <GuestMenuView
             menuItems={menuItems}
-            tables={visibleTables}
+            tables={tables}
             settings={settings}
             categories={syncedCategories}
-            dishCategoryLabels={dishCategoryLabels}
             presetTableId={guestTableId}
             presetTableName={guestTableName}
-            presetMode="dinein"
             loading={!dataLoaded}
+            loadError={menuError}
+            onRetryLoad={() => {
+              void reconnectFirestore();
+              setDataLoaded(false);
+              setMenuRetryTick((t) => t + 1);
+            }}
             onSubmitOrder={handleGuestOrderSubmit}
             onCallWaiter={handleCallWaiter}
           />
@@ -1057,14 +1404,14 @@ function RestaurantApp() {
 
         {showPasscodeModal && (
           <PasscodeModal
+            cashiers={cashiers}
             onClose={() => setShowPasscodeModal(false)}
-            onSuccess={(role) => {
+            onSuccess={(role, cashierName) => {
               setStaffRole(role);
+              setActiveCashierName(cashierName || null);
               setShowPasscodeModal(false);
               setView(role === 'cashier' ? 'cashier' : 'admin');
-              if (role === 'admin') {
-                setAdminTab('orders');
-              }
+              if (role === 'admin') setAdminTab('orders');
             }}
           />
         )}
@@ -1072,25 +1419,25 @@ function RestaurantApp() {
     );
   }
 
-  // AUTHENTICATED STAFF / ADMIN (No cluttered Menu QR / Caissier / Cuisine pill bar)
+  // AUTHENTICATED STAFF / ADMIN
   return (
     <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
       <OfflineBanner />
 
-      <header className="no-print sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-[#E2E8F0]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="font-display text-xl sm:text-2xl font-semibold text-[#065F46] whitespace-nowrap truncate">
+      <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0]">
+        <div className="max-w-7xl mx-auto px-2 sm:px-3 h-12 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="font-display text-lg font-semibold text-[#065F46] whitespace-nowrap truncate">
               {settings.restaurantName}
             </span>
             {isOnline ? (
-              <Wifi className="w-4 h-4 text-[#059669] shrink-0" />
+              <Wifi className="w-3.5 h-3.5 text-[#059669] shrink-0" />
             ) : (
-              <WifiOff className="w-4 h-4 text-[#D97706] shrink-0" />
+              <WifiOff className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
             )}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {isAdmin && activeView === 'menu' && (
               <button
                 type="button"
@@ -1098,10 +1445,10 @@ function RestaurantApp() {
                   setAdminTab('places');
                   setView('admin');
                 }}
-                className="min-h-[38px] px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                className="h-8 px-2.5 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center gap-1 whitespace-nowrap"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Retour Places &amp; QR</span>
+                <span>QR</span>
               </button>
             )}
             <button
@@ -1115,88 +1462,69 @@ function RestaurantApp() {
                   await requestNotificationPermission();
                 }
               }}
-              className={`min-h-[38px] px-3 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              className={`h-8 px-2.5 rounded-full border text-xs font-semibold flex items-center gap-1 transition-colors ${
                 soundEnabled
                   ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]'
                   : 'border-[#E2E8F0] bg-white text-[#64748B]'
               }`}
-              title={soundEnabled ? 'Alertes sonores activées' : 'Alertes sonores désactivées'}
-              aria-label="Alertes nouvelles commandes"
+              aria-label="Alertes sonores"
             >
-              {soundEnabled ? (
-                <Bell className="w-4 h-4" />
-              ) : (
-                <BellOff className="w-4 h-4" />
-              )}
-              <span className="hidden sm:inline">{soundEnabled ? 'Alertes' : 'Muet'}</span>
+              {soundEnabled ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
             </button>
             <PWAInstallButton compact />
-            <div className="hidden sm:block text-right">
-              <div className="text-xs font-semibold text-[#1E293B]">Équipe</div>
-              <div className="text-[10px] text-[#059669] font-medium">
-                {staffRole ? ACCESS_ROLE_LABELS[staffRole] : ''}
-              </div>
-            </div>
+            <span className="hidden sm:inline text-[11px] font-semibold text-[#059669] px-1">
+              {activeCashierName
+                ? `Caissier · ${activeCashierName}`
+                : staffRole
+                  ? ACCESS_ROLE_LABELS[staffRole]
+                  : ''}
+            </span>
             <button
               type="button"
-              onClick={() => setStaffRole(null)}
-              className="min-h-[38px] min-w-[38px] rounded-full border border-[#E2E8F0] bg-white flex items-center justify-center text-[#64748B] hover:text-[#1E293B]"
+              onClick={() => {
+                setStaffRole(null);
+                setActiveCashierName(null);
+                setReceiptView(null);
+                setNewOrderAlert(null);
+                setWaiterCallAlert(null);
+              }}
+              className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white flex items-center justify-center text-[#64748B] hover:text-[#1E293B]"
               aria-label="Verrouiller"
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       </header>
 
-      {/* Prominent live alert banner when a customer calls a waiter */}
       {waiterCallAlert && (
-        <div className="no-print fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-[#B45309] text-white rounded-3xl p-4 shadow-2xl border-2 border-[#FCD34D] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center shrink-0 animate-pulse">
-              <BellRing className="w-5 h-5 text-[#FEF3C7]" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold uppercase tracking-wide text-[#FEF3C7]">
-                Appel serveur !
-              </p>
-              <p className="text-sm font-semibold truncate">
-                {waiterCallAlert.name} demande un serveur
-              </p>
-            </div>
+        <div className="no-print fixed top-14 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1rem)] max-w-md bg-[#B45309] text-white rounded-2xl px-3 py-2 shadow-xl border border-[#FCD34D] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <BellRing className="w-4 h-4 text-[#FEF3C7] shrink-0 animate-pulse" />
+            <p className="text-xs font-semibold truncate">
+              Appel serveur : {waiterCallAlert.name}
+            </p>
           </div>
           <button
             type="button"
             onClick={() => void handleDismissWaiterCall(waiterCallAlert)}
-            className="min-h-[36px] px-4 rounded-full bg-white text-[#92400E] text-xs font-bold hover:bg-[#FFFBEB] shrink-0"
+            className="h-7 px-3 rounded-full bg-white text-[#92400E] text-xs font-bold shrink-0"
           >
-            Compris
+            OK
           </button>
         </div>
       )}
 
-      {/* Prominent live alert banner when a new order arrives */}
       {newOrderAlert && !waiterCallAlert && (
-        <div className="no-print fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md bg-[#065F46] text-white rounded-3xl p-4 shadow-2xl border-2 border-[#34D399] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center shrink-0 animate-pulse">
-              <Bell className="w-5 h-5 text-[#A7F3D0]" />
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-bold uppercase tracking-wide text-[#A7F3D0]">
-                {newOrderAlert.count > 1
-                  ? `${newOrderAlert.count} nouvelles commandes !`
-                  : 'Nouvelle commande !'}
-              </p>
-              <p className="text-sm font-semibold truncate">
-                {newOrderAlert.tableLabel} · {newOrderAlert.orderNumber} ·{' '}
-                <span className="font-mono">
-                  {formatMoney(newOrderAlert.total, settings.currency || 'XOF')}
-                </span>
-              </p>
-            </div>
+        <div className="no-print fixed top-14 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1rem)] max-w-md bg-[#065F46] text-white rounded-2xl px-3 py-2 shadow-xl border border-[#34D399] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Bell className="w-4 h-4 text-[#A7F3D0] shrink-0 animate-pulse" />
+            <p className="text-xs font-semibold truncate">
+              {newOrderAlert.tableLabel} · {newOrderAlert.orderNumber} ·{' '}
+              <span className="font-mono">{formatMoney(newOrderAlert.total, settings.currency || 'XOF')}</span>
+            </p>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -1208,82 +1536,61 @@ function RestaurantApp() {
                   setView('cashier');
                 }
               }}
-              className="min-h-[36px] px-3.5 rounded-full bg-white text-[#065F46] text-xs font-bold hover:bg-[#ECFDF5]"
+              className="h-7 px-2.5 rounded-full bg-white text-[#065F46] text-xs font-bold"
             >
               Voir
             </button>
             <button
               type="button"
               onClick={() => setNewOrderAlert(null)}
-              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
-              aria-label="Fermer l'alerte"
+              className="w-7 h-7 rounded-full bg-white/15 flex items-center justify-center"
+              aria-label="Fermer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-12">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-2 sm:px-3 py-2 pb-20 md:pb-4">
         {syncError && (
-          <div className="mb-5 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium px-4 py-3 rounded-2xl flex items-center justify-between gap-3">
+          <div className="mb-2 bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] text-xs font-medium px-3 py-1.5 rounded-xl flex items-center justify-between gap-2">
             <span>{syncError}</span>
-            <button
-              type="button"
-              onClick={() => setSyncError(null)}
-              className="underline font-semibold shrink-0"
-            >
-              Fermer
+            <button type="button" onClick={() => setSyncError(null)} className="underline font-semibold shrink-0">
+              OK
             </button>
           </div>
         )}
-        {dataLoaded && menuItems.length === 0 && isAdmin && (
-          <div className="mb-6 bg-white border border-[#A7F3D0] rounded-3xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
-            <div>
-              <h2 className="font-display text-xl font-semibold text-[#1E293B]">
-                Configurez votre carte
-              </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                Ajoutez vos plats, vos tables et imprimez vos codes QR.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminTab('settings');
-                  setView('admin');
-                }}
-                className="min-h-[42px] px-5 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-sm font-semibold hover:border-[#059669] hover:text-[#065F46] transition-colors"
-              >
-                Paramètres
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminTab('inventory');
-                  setView('admin');
-                }}
-                className="min-h-[42px] px-5 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2"
-              >
-                <ShoppingBag className="w-4 h-4" />
-                <span>Plats &amp; Catégories</span>
-              </button>
-            </div>
+
+        {dataLoaded && menuItems.length === 0 && isAdmin && activeView === 'admin' && adminTab === 'orders' && (
+          <div className="mb-2 bg-white border border-[#A7F3D0] rounded-2xl px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#1E293B]">Ajoutez vos plats pour ouvrir la carte.</span>
+            <button
+              type="button"
+              onClick={() => setAdminTab('inventory')}
+              className="h-8 px-3 rounded-full bg-[#059669] text-white text-xs font-semibold flex items-center gap-1 shrink-0"
+            >
+              <ShoppingBag className="w-3.5 h-3.5" />
+              <span>Plats</span>
+            </button>
           </div>
         )}
 
         {activeView === 'menu' && (
           <GuestMenuView
             menuItems={menuItems}
-            tables={visibleTables}
+            tables={tables}
             settings={settings}
             categories={syncedCategories}
-            dishCategoryLabels={dishCategoryLabels}
             presetTableId={guestTableId}
             presetTableName={guestTableName}
-            presetMode="dinein"
             loading={!dataLoaded}
+            loadError={menuError}
+            onRetryLoad={() => {
+              void reconnectFirestore();
+              setDataLoaded(false);
+              setMenuRetryTick((t) => t + 1);
+            }}
             onSubmitOrder={handleGuestOrderSubmit}
             onCallWaiter={handleCallWaiter}
           />
@@ -1291,13 +1598,13 @@ function RestaurantApp() {
 
         {activeView === 'cashier' && (
           <CashierView
-            tables={visibleTables}
+            tables={tables}
             menuItems={menuItems}
             categories={syncedCategories}
-            dishCategoryLabels={dishCategoryLabels}
             orders={orders}
             invoices={invoices}
             settings={settings}
+            onAcceptOrder={handleAcceptOrder}
             onMarkDeliveredAndPaid={handleMarkDeliveredAndPaid}
             onDirectCounterSale={handleDirectCounterSale}
             onCancelOrder={handleCancelOrder}
@@ -1310,12 +1617,12 @@ function RestaurantApp() {
           <AdminDashboardView
             tab={adminTab}
             onTabChange={setAdminTab}
-            tables={visibleTables}
+            tables={tables}
             menuItems={menuItems}
             categories={syncedCategories}
-            dishCategoryLabels={dishCategoryLabels}
             orders={orders}
             invoices={invoices}
+            expenses={expenses}
             settings={settings}
             onOpenGuestMenu={openGuestMenuForTable}
             onAdjustStock={handleAdjustStock}
@@ -1328,11 +1635,19 @@ function RestaurantApp() {
             onSaveTable={handleSaveTable}
             onDeleteTable={handleDeleteTable}
             onUpdateSettings={handleUpdateSettings}
+            onAcceptOrder={handleAcceptOrder}
             onMarkDeliveredAndPaid={handleMarkDeliveredAndPaid}
             onDirectCounterSale={handleDirectCounterSale}
             onCancelOrder={handleCancelOrder}
+            onDeleteInvoice={handleDeleteInvoice}
+            onClearSalesHistory={handleClearSalesHistory}
+            onSaveExpense={handleSaveExpense}
+            onDeleteExpense={handleDeleteExpense}
             onSyncPins={handleSyncPins}
-            cloudConfigSynced={cloudConfigSynced}
+            cashiers={cashiers}
+            onAddCashier={handleAddCashier}
+            onUpdateCashier={handleUpdateCashier}
+            onDeleteCashier={handleDeleteCashier}
             onViewReceipt={(invoice, order) => setReceiptView({ invoice, order })}
           />
         )}

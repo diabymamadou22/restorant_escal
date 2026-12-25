@@ -200,6 +200,35 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["restaurantName", "taxRate", "currency", "soundAlerts", "pushAlerts", "updatedAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Synced app configuration including categories, passcode hashes, and named cashier accounts.",
+      "type": "object",
+      "properties": {
+        "categoriesJson": { "type": "string", "minLength": 2, "maxLength": 10000 },
+        "cashiersJson": { "type": "string", "maxLength": 20000 },
+        "adminPinHash": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+        "cashierPinHash": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["categoriesJson", "adminPinHash", "cashierPinHash", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Restaurant operating expense recorded by admin for net profit calculation.",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["Achats", "Salaires", "Loyer", "Énergie", "Transport", "Entretien", "Autre"] },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["label", "category", "amount", "date", "createdBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -258,6 +287,10 @@
     "/settings/{settingId}": {
       "schema": "RestaurantSettings",
       "description": "Global restaurant configuration."
+    },
+    "/expenses/{expenseId}": {
+      "schema": "Expense",
+      "description": "Operating expenses synced in real time for net profit tracking."
     }
   }
 }

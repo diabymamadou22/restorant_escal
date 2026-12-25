@@ -12,12 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import type { MenuCategory, MenuItem } from '../types';
-import { DISH_IMAGE_PRESETS } from '../lib/constants';
-import {
-  getBaseCategoryForLabel,
-  slugifyCategoryId,
-  type CategoryItem,
-} from '../lib/categories';
+import { DISH_IMAGE_PRESETS, formatPriceInput, resolveLegacyDishImageUrl } from '../lib/constants';
+import { getBaseCategoryForLabel, slugifyCategoryId, type CategoryItem } from '../lib/categories';
 import { compressDishImageFile, isSafeImageUrl } from '../lib/imageUtils';
 import { DishImage } from './DishImage';
 
@@ -38,7 +34,6 @@ export interface DishFormPayload {
 
 interface DishEditorModalProps {
   initialItem?: MenuItem | null;
-  initialCategoryLabel?: string;
   categories: CategoryItem[];
   currency: 'EUR' | 'USD' | 'CHF' | 'XOF';
   onAddCategory?: (cat: CategoryItem) => void;
@@ -50,7 +45,6 @@ type ExtraImageTab = 'none' | 'gallery' | 'url';
 
 export const DishEditorModal: React.FC<DishEditorModalProps> = ({
   initialItem,
-  initialCategoryLabel,
   categories,
   currency,
   onAddCategory,
@@ -61,9 +55,11 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [name, setName] = useState(initialItem?.name || '');
-  const [price, setPrice] = useState(initialItem ? String(initialItem.price) : '');
+  const [price, setPrice] = useState(
+    initialItem ? formatPriceInput(String(initialItem.price), currency !== 'XOF') : ''
+  );
   const [category, setCategory] = useState<MenuCategory>(
-    initialCategoryLabel || initialItem?.category || categories[0]?.label || 'Plats'
+    initialItem?.category || categories[0]?.label || 'Plats'
   );
   const [newCategoryDraft, setNewCategoryDraft] = useState('');
   const [stock, setStock] = useState(initialItem ? String(initialItem.stock) : '99');
@@ -75,7 +71,9 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
   const [showMoreOptions, setShowMoreOptions] = useState(isEditing);
 
   const [extraImageTab, setExtraImageTab] = useState<ExtraImageTab>('none');
-  const [imageUrl, setImageUrl] = useState(initialItem?.imageUrl || '');
+  const [imageUrl, setImageUrl] = useState(
+    initialItem?.imageUrl ? resolveLegacyDishImageUrl(initialItem.imageUrl) : ''
+  );
   const [uploadedImage, setUploadedImage] = useState<{
     dataUrl: string;
     mimeType: 'image/jpeg' | 'image/webp';
@@ -103,7 +101,7 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
       setImageUrl('');
       setExtraImageTab('none');
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Impossible de charger l'image.");
+      setError(err instanceof Error ? err.message : "Erreur d'image.");
     } finally {
       setCompressing(false);
     }
@@ -123,12 +121,8 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
       if (!uploadedImage) setImageUrl('');
       return;
     }
-    if (trimmed.length > 500) {
-      setError("Lien d'image trop long (500 caractères max).");
-      return;
-    }
-    if (!isSafeImageUrl(trimmed)) {
-      setError('Utilisez un lien commençant par https://');
+    if (trimmed.length > 500 || !isSafeImageUrl(trimmed)) {
+      setError('Lien https:// invalide.');
       return;
     }
     setUploadedImage(null);
@@ -152,30 +146,30 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setError('Indiquez le nom du plat.');
+      setError('Nom requis.');
       return;
     }
-
-    const parsedPrice = Number(price.replace(/\s+/g, '').replace(',', '.'));
+    const parsedPrice = Number(price.replace(/[\s\u00A0\u202F]+/g, '').replace(',', '.'));
     if (!Number.isFinite(parsedPrice) || parsedPrice < 0 || parsedPrice > 10000000) {
-      setError('Indiquez un prix valide.');
+      setError('Prix invalide.');
       return;
     }
-
     if (
+      !uploadedImage &&
       extraImageTab === 'url' &&
       urlDraft.trim() &&
       (!isSafeImageUrl(urlDraft.trim()) || urlDraft.trim().length > 500)
     ) {
-      setError("Le lien d'image n'est pas valide.");
+      setError("Lien d'image invalide.");
       return;
     }
 
-    const parsedStock = Math.max(0, Math.min(100000, Math.round(Number(stock) || 99)));
-    const parsedPrep = Math.max(0, Math.min(240, Math.round(Number(prepMinutes) || 10)));
+    const stockNum = stock.trim() === '' ? 99 : Number(stock);
+    const prepNum = prepMinutes.trim() === '' ? 10 : Number(prepMinutes);
+    const parsedStock = Math.max(0, Math.min(100000, Math.round(Number.isFinite(stockNum) ? stockNum : 99)));
+    const parsedPrep = Math.max(0, Math.min(240, Math.round(Number.isFinite(prepNum) ? prepNum : 10)));
 
     setSaving(true);
     try {
@@ -195,9 +189,7 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
       });
       onClose();
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Erreur lors de l'enregistrement du plat."
-      );
+      setError(err instanceof Error ? err.message : "Erreur d'enregistrement.");
     } finally {
       setSaving(false);
     }
@@ -205,38 +197,32 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/35 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/35 backdrop-blur-xs p-0 sm:p-3"
       role="dialog"
       aria-modal="true"
-      aria-label={isEditing ? 'Modifier le plat' : 'Nouveau plat'}
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden max-h-[94vh] flex flex-col shadow-2xl border border-[#E2E8F0]"
+        className="w-full max-w-md bg-white rounded-t-2xl sm:rounded-2xl overflow-hidden max-h-[94vh] flex flex-col shadow-2xl border border-[#E2E8F0]"
       >
-        {/* Header */}
-        <div className="px-6 py-4 border-b border-[#F1F5F9] flex items-center justify-between gap-4 shrink-0">
-          <h2 className="font-display text-2xl font-semibold text-[#1E293B]">
+        <div className="px-3 py-2.5 border-b border-[#F1F5F9] flex items-center justify-between shrink-0">
+          <h2 className="font-display text-lg font-semibold text-[#1E293B]">
             {isEditing ? 'Modifier le plat' : 'Nouveau plat'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="w-9 h-9 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center hover:bg-[#E2E8F0]"
+            className="w-7 h-7 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
             aria-label="Fermer"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Fast body: Name + Price + Category + Photo */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* 1. Name & Price */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-[#475569] mb-1">
-                Nom du plat *
-              </label>
+        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-2">
+              <label className="block text-[11px] font-semibold text-[#475569] mb-1">Nom *</label>
               <input
                 type="text"
                 required
@@ -244,58 +230,44 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                 maxLength={80}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Ex : Poulet Yassa, Thiéboudienne..."
-                className="w-full min-h-[46px] px-4 rounded-xl border border-[#CBD5E1] bg-white text-sm text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                placeholder="Poulet Yassa"
+                className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] text-xs"
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[#475569] mb-1">
-                Prix ({currency === 'XOF' ? 'FCFA' : currency}) *
+              <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+                Prix ({currency === 'XOF' ? 'CFA' : currency}) *
               </label>
               <input
                 type="text"
-                inputMode="decimal"
+                inputMode={currency === 'XOF' ? 'numeric' : 'decimal'}
                 required
                 value={price}
-                onChange={(e) => setPrice(e.target.value)}
-                placeholder={currency === 'XOF' ? '2500' : '14.50'}
-                className="w-full min-h-[46px] px-4 rounded-xl border border-[#CBD5E1] bg-white text-sm font-mono tabular-nums text-[#1E293B] focus:outline-none focus:border-[#059669]"
+                onChange={(e) => setPrice(formatPriceInput(e.target.value, currency !== 'XOF'))}
+                placeholder={currency === 'XOF' ? '2 500' : '14.50'}
+                className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] text-xs font-mono tabular-nums"
               />
             </div>
           </div>
 
-          {/* 2. Category + direct inline add */}
-          <div className="space-y-2">
-            <label className="block text-xs font-semibold text-[#475569]">
-              Catégorie *
-            </label>
-            <div className="flex flex-wrap gap-1.5">
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-semibold text-[#475569]">Catégorie *</label>
+            <div className="flex flex-wrap gap-1">
               {categories.map((c) => (
                 <button
                   key={c.id}
                   type="button"
                   onClick={() => setCategory(c.label)}
-                  className={`min-h-[36px] px-3.5 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
-                    category === c.label
-                      ? 'bg-[#059669] text-white'
-                      : 'bg-[#F1F5F9] text-[#475569] hover:text-[#1E293B]'
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-semibold whitespace-nowrap ${
+                    category === c.label ? 'bg-[#059669] text-white' : 'bg-[#F1F5F9] text-[#475569]'
                   }`}
                 >
                   {c.label}
                 </button>
               ))}
-              {!categories.some((c) => c.label === category) && category && (
-                <button
-                  type="button"
-                  onClick={() => setCategory(category)}
-                  className="min-h-[36px] px-3.5 rounded-full text-xs font-semibold bg-[#059669] text-white whitespace-nowrap"
-                >
-                  {category}
-                </button>
-              )}
             </div>
             {onAddCategory && (
-              <div className="flex gap-2 pt-1">
+              <div className="flex gap-1.5">
                 <input
                   type="text"
                   maxLength={40}
@@ -307,37 +279,26 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                       handleCreateInlineCategory();
                     }
                   }}
-                  placeholder="+ Créer une nouvelle catégorie..."
-                  className="flex-1 min-w-0 min-h-[36px] px-3 rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#059669] focus:bg-white"
+                  placeholder="+ Nouvelle catégorie…"
+                  className="flex-1 h-8 px-2.5 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] text-xs"
                 />
                 {newCategoryDraft.trim() && (
                   <button
                     type="button"
                     onClick={handleCreateInlineCategory}
-                    className="min-h-[36px] px-3.5 rounded-xl bg-[#065F46] text-white text-xs font-semibold flex items-center gap-1 shrink-0"
+                    className="h-8 px-2.5 rounded-lg bg-[#065F46] text-white text-xs font-semibold flex items-center gap-1"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Créer</span>
+                    <Plus className="w-3 h-3" />
                   </button>
                 )}
               </div>
             )}
           </div>
 
-          {/* 3. One-tap optional photo */}
-          <div className="space-y-2.5">
-            <label className="block text-xs font-semibold text-[#475569]">
-              Photo du plat (optionnel)
-            </label>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <div className="flex items-center gap-3">
-              <div className="relative w-20 h-16 rounded-2xl overflow-hidden bg-[#F1F5F9] border border-[#E2E8F0] shrink-0">
+          <div className="space-y-1.5">
+            <input ref={fileInputRef} type="file" accept="image/*" onChange={handleFileChange} className="hidden" />
+            <div className="flex items-center gap-2">
+              <div className="relative w-16 h-12 rounded-xl overflow-hidden bg-[#F1F5F9] border border-[#E2E8F0] shrink-0">
                 <DishImage
                   src={previewSrc}
                   alt={name || 'Aperçu'}
@@ -352,61 +313,53 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                       setImageUrl('');
                       setUrlDraft('');
                     }}
-                    className="absolute top-1 right-1 w-6 h-6 rounded-full bg-white/95 text-[#DC2626] flex items-center justify-center shadow-xs"
-                    aria-label="Retirer la photo"
+                    className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-white text-[#DC2626] flex items-center justify-center"
+                    aria-label="Retirer"
                   >
-                    <Trash2 className="w-3 h-3" />
+                    <Trash2 className="w-2.5 h-2.5" />
                   </button>
                 )}
               </div>
 
-              <div className="flex-1 flex flex-wrap gap-2">
+              <div className="flex-1 flex flex-wrap gap-1.5">
                 <button
                   type="button"
                   disabled={compressing}
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[42px] px-4 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-semibold hover:bg-[#D1FAE5] flex items-center gap-2 transition-colors"
+                  className="h-8 px-3 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-semibold flex items-center gap-1"
                 >
-                  {compressing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Camera className="w-4 h-4" />
-                  )}
-                  <span>{previewSrc ? 'Changer' : 'Choisir une photo'}</span>
+                  {compressing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+                  <span>Photo</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    setExtraImageTab((t) => (t === 'gallery' ? 'none' : 'gallery'))
-                  }
-                  className={`min-h-[42px] px-3.5 rounded-full border text-xs font-medium flex items-center gap-1.5 ${
+                  onClick={() => setExtraImageTab((t) => (t === 'gallery' ? 'none' : 'gallery'))}
+                  className={`h-8 px-2.5 rounded-full border text-xs font-medium flex items-center gap-1 ${
                     extraImageTab === 'gallery'
                       ? 'border-[#059669] text-[#065F46] bg-[#ECFDF5]'
                       : 'border-[#E2E8F0] text-[#475569] bg-white'
                   }`}
                 >
-                  <ImageIcon className="w-3.5 h-3.5" />
+                  <ImageIcon className="w-3 h-3" />
                   <span>Exemples</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    setExtraImageTab((t) => (t === 'url' ? 'none' : 'url'))
-                  }
-                  className={`min-h-[42px] px-3.5 rounded-full border text-xs font-medium flex items-center gap-1.5 ${
+                  onClick={() => setExtraImageTab((t) => (t === 'url' ? 'none' : 'url'))}
+                  className={`h-8 px-2.5 rounded-full border text-xs font-medium flex items-center gap-1 ${
                     extraImageTab === 'url'
                       ? 'border-[#059669] text-[#065F46] bg-[#ECFDF5]'
                       : 'border-[#E2E8F0] text-[#475569] bg-white'
                   }`}
                 >
-                  <Link2 className="w-3.5 h-3.5" />
+                  <Link2 className="w-3 h-3" />
                   <span>Lien</span>
                 </button>
               </div>
             </div>
 
             {extraImageTab === 'gallery' && (
-              <div className="grid grid-cols-4 sm:grid-cols-7 gap-2 pt-1">
+              <div className="grid grid-cols-7 gap-1">
                 {DISH_IMAGE_PRESETS.map((preset) => {
                   const selected = !uploadedImage && imageUrl === preset.url;
                   return (
@@ -419,19 +372,14 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                         setUrlDraft('');
                         setExtraImageTab('none');
                       }}
-                      className={`relative aspect-[4/3] rounded-xl overflow-hidden border-2 ${
+                      className={`relative aspect-[4/3] rounded-lg overflow-hidden border-2 ${
                         selected ? 'border-[#059669]' : 'border-transparent'
                       }`}
-                      title={preset.label}
                     >
-                      <img
-                        src={preset.url}
-                        alt={preset.label}
-                        className="w-full h-full object-cover"
-                      />
+                      <img src={preset.url} alt={preset.label} className="w-full h-full object-cover" />
                       {selected && (
                         <span className="absolute inset-0 bg-[#065F46]/40 flex items-center justify-center text-white">
-                          <Check className="w-4 h-4" />
+                          <Check className="w-3.5 h-3.5" />
                         </span>
                       )}
                     </button>
@@ -445,61 +393,52 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                 type="url"
                 value={urlDraft}
                 onChange={(e) => handleApplyUrl(e.target.value)}
-                placeholder="https://exemple.com/mon-plat.jpg"
-                className="w-full min-h-[40px] px-3.5 rounded-xl border border-[#CBD5E1] bg-white text-xs"
+                placeholder="https://…"
+                className="w-full h-8 px-2.5 rounded-lg border border-[#CBD5E1] text-xs"
               />
             )}
           </div>
 
-          {/* 4. Optional details toggle */}
-          <div className="pt-1 border-t border-[#F1F5F9]">
+          <div className="border-t border-[#F1F5F9] pt-1">
             <button
               type="button"
               onClick={() => setShowMoreOptions((v) => !v)}
-              className="w-full py-2 flex items-center justify-between text-xs font-semibold text-[#64748B] hover:text-[#1E293B]"
+              className="w-full py-1 flex items-center justify-between text-[11px] font-semibold text-[#64748B]"
             >
-              <span>Plus d’options (stock, description, visibilité)</span>
-              {showMoreOptions ? (
-                <ChevronUp className="w-4 h-4" />
-              ) : (
-                <ChevronDown className="w-4 h-4" />
-              )}
+              <span>Options (stock, description)</span>
+              {showMoreOptions ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
 
             {showMoreOptions && (
-              <div className="space-y-3 pt-2">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div className="space-y-2 pt-1.5">
+                <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <label className="block text-xs font-medium text-[#475569] mb-1">
-                      Stock
-                    </label>
+                    <label className="block text-[10px] font-medium text-[#475569] mb-0.5">Stock</label>
                     <input
                       type="number"
                       min={0}
                       max={100000}
                       value={stock}
                       onChange={(e) => setStock(e.target.value)}
-                      className="w-full min-h-[40px] px-3 rounded-xl border border-[#CBD5E1] text-sm font-mono tabular-nums"
+                      className="w-full h-8 px-2 rounded-lg border border-[#CBD5E1] text-xs font-mono tabular-nums"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#475569] mb-1">
-                      Prep (min)
-                    </label>
+                    <label className="block text-[10px] font-medium text-[#475569] mb-0.5">Prep (m)</label>
                     <input
                       type="number"
                       min={0}
                       max={240}
                       value={prepMinutes}
                       onChange={(e) => setPrepMinutes(e.target.value)}
-                      className="w-full min-h-[40px] px-3 rounded-xl border border-[#CBD5E1] text-sm font-mono tabular-nums"
+                      className="w-full h-8 px-2 rounded-lg border border-[#CBD5E1] text-xs font-mono tabular-nums"
                     />
                   </div>
-                  <div className="col-span-2 sm:col-span-1 flex items-end">
+                  <div className="flex items-end">
                     <button
                       type="button"
                       onClick={() => setAvailable((a) => !a)}
-                      className={`w-full min-h-[40px] px-3 rounded-xl border text-xs font-semibold ${
+                      className={`w-full h-8 px-2 rounded-lg border text-[11px] font-semibold ${
                         available
                           ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
                           : 'bg-[#F8FAFC] border-[#CBD5E1] text-[#64748B]'
@@ -514,36 +453,35 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
                   maxLength={240}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Courte description (optionnel)"
-                  className="w-full px-3.5 py-2 rounded-xl border border-[#CBD5E1] text-xs resize-none"
+                  placeholder="Description (optionnel)"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#CBD5E1] text-xs resize-none"
                 />
               </div>
             )}
           </div>
 
           {error && (
-            <div className="rounded-xl bg-[#FEF2F2] border border-[#FECACA] px-4 py-2.5 text-xs font-medium text-[#B91C1C]">
+            <div className="rounded-lg bg-[#FEF2F2] border border-[#FECACA] px-2.5 py-1.5 text-[11px] font-medium text-[#B91C1C]">
               {error}
             </div>
           )}
         </div>
 
-        {/* Footer */}
-        <div className="px-6 py-4 bg-[#F8FAFC] border-t border-[#E2E8F0] flex items-center justify-end gap-2.5 shrink-0">
+        <div className="px-3 py-2.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex justify-end gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[44px] px-5 rounded-full border border-[#CBD5E1] bg-white text-sm font-medium text-[#475569]"
+            className="h-9 px-3.5 rounded-full border border-[#CBD5E1] bg-white text-xs font-medium text-[#475569]"
           >
             Annuler
           </button>
           <button
             type="submit"
             disabled={saving || compressing}
-            className="min-h-[44px] px-6 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center gap-2 disabled:opacity-60"
+            className="h-9 px-4 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center gap-1.5 disabled:opacity-60"
           >
-            {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>{saving ? 'Enregistrement...' : isEditing ? 'Enregistrer' : 'Ajouter'}</span>
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{saving ? '…' : isEditing ? 'Enregistrer' : 'Ajouter'}</span>
           </button>
         </div>
       </form>

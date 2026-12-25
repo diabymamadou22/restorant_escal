@@ -1,45 +1,67 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
+  AlertCircle,
   Banknote,
   BellRing,
   CheckCircle2,
+  Clock,
   Loader2,
   Minus,
   Plus,
+  RefreshCw,
   Search,
   ShoppingBag,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   DiningTable,
   MenuCategory,
   MenuItem,
+  Order,
   OrderItem,
   PaidMethod,
   RestaurantSettings,
 } from '../types';
 import { formatMoney } from '../lib/constants';
-import { getDishDisplayCategory, type CategoryItem } from '../lib/categories';
+import { db } from '../lib/firebase';
+import type { CategoryItem } from '../lib/categories';
 import { DishImage } from './DishImage';
 
-const LEGACY_ACTIVE_ORDER_KEY = 'tf_guest_active_order_v1';
+const ACTIVE_ORDER_STORAGE_KEY = 'tf_guest_active_order_id_v1';
+
+function readTrackedOrderId(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_ORDER_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveTrackedOrderId(id: string | null) {
+  try {
+    if (id) window.localStorage.setItem(ACTIVE_ORDER_STORAGE_KEY, id);
+    else window.localStorage.removeItem(ACTIVE_ORDER_STORAGE_KEY);
+  } catch {
+    // private browsing / blocked storage
+  }
+}
 
 interface GuestMenuViewProps {
   menuItems: MenuItem[];
   tables: DiningTable[];
   settings: RestaurantSettings;
   categories?: CategoryItem[];
-  dishCategoryLabels?: Record<string, string>;
   presetTableId?: string | null;
   presetTableName?: string | null;
-  presetMode?: 'dinein' | 'delivery';
   loading?: boolean;
+  loadError?: string | null;
+  onRetryLoad?: () => void;
   onSubmitOrder: (payload: {
-    mode: 'dinein' | 'delivery';
     table?: DiningTable;
     fallbackTableId?: string | null;
     fallbackTableName?: string | null;
-    deliveryPlace: string;
     customerName: string;
     items: OrderItem[];
     paymentMethod: PaidMethod;
@@ -53,11 +75,11 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   tables,
   settings,
   categories = [],
-  dishCategoryLabels,
   presetTableId,
   presetTableName,
-  presetMode = 'delivery',
   loading = false,
+  loadError = null,
+  onRetryLoad,
   onSubmitOrder,
   onCallWaiter,
 }) => {
@@ -73,26 +95,40 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   const [orderError, setOrderError] = useState<string | null>(null);
   const [callingWaiter, setCallingWaiter] = useState(false);
   const [waiterCooldown, setWaiterCooldown] = useState(0);
+  const [trackedOrderId, setTrackedOrderId] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? readTrackedOrderId() : null
+  );
+  const [trackedOrder, setTrackedOrder] = useState<Order | null>(null);
   const currency = settings.currency || 'XOF';
 
-  // Clear any legacy saved tracking screen from previous versions
   useEffect(() => {
-    try {
-      window.localStorage.removeItem(LEGACY_ACTIVE_ORDER_KEY);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  useEffect(() => {
-    if (presetTableId) {
-      setSelectedTableId(presetTableId);
-    }
+    if (presetTableId) setSelectedTableId(presetTableId);
   }, [presetTableId]);
 
   useEffect(() => {
+    if (!trackedOrderId) {
+      setTrackedOrder(null);
+      return;
+    }
+    const unsub = onSnapshot(
+      doc(db, 'orders', trackedOrderId),
+      (snap) => {
+        if (!snap.exists()) {
+          setTrackedOrder(null);
+          return;
+        }
+        setTrackedOrder({ id: snap.id, ...(snap.data() as Omit<Order, 'id'>) });
+      },
+      () => {
+        // Ignore transient read errors while offline
+      }
+    );
+    return () => unsub();
+  }, [trackedOrderId]);
+
+  useEffect(() => {
     if (!sentNotice) return;
-    const timer = window.setTimeout(() => setSentNotice(null), 5000);
+    const timer = window.setTimeout(() => setSentNotice(null), 4500);
     return () => window.clearTimeout(timer);
   }, [sentNotice]);
 
@@ -108,9 +144,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   );
 
   const visibleCategories = useMemo(() => {
-    const present = new Set(
-      availableItems.map((i) => getDishDisplayCategory(i, dishCategoryLabels))
-    );
+    const present = new Set(availableItems.map((i) => i.category));
     const ordered: string[] = [];
     categories.forEach((c) => {
       if (present.has(c.label) && !ordered.includes(c.label)) ordered.push(c.label);
@@ -119,27 +153,33 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
       if (!ordered.includes(label)) ordered.push(label);
     });
     return ordered;
-  }, [availableItems, categories, dishCategoryLabels]);
+  }, [availableItems, categories]);
+
+  useEffect(() => {
+    if (category !== 'Tout' && !visibleCategories.includes(category)) {
+      setCategory('Tout');
+    }
+  }, [category, visibleCategories]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return availableItems.filter((item) => {
-      const displayCat = getDishDisplayCategory(item, dishCategoryLabels);
-      const catOk = category === 'Tout' || displayCat === category;
+      const catOk = category === 'Tout' || item.category === category;
       const searchOk =
         !q ||
         item.name.toLowerCase().includes(q) ||
-        displayCat.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
         (item.description || '').toLowerCase().includes(q);
       return catOk && searchOk;
     });
-  }, [availableItems, category, search, dishCategoryLabels]);
+  }, [availableItems, category, search]);
 
   const selectedTable = useMemo(
     () => tables.find((t) => t.id === selectedTableId),
     [tables, selectedTableId]
   );
 
+  const resolvedTableBadge = selectedTable?.name || presetTableName || null;
   const cartCount = useMemo(() => cart.reduce((s, i) => s + i.quantity, 0), [cart]);
   const total = useMemo(() => cart.reduce((s, i) => s + i.price * i.quantity, 0), [cart]);
 
@@ -158,9 +198,14 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   };
 
   const adjustQty = (id: string, delta: number) => {
+    const maxStock = menuItems.find((m) => m.id === id)?.stock ?? Infinity;
     setCart((prev) =>
       prev
-        .map((i) => (i.menuItemId === id ? { ...i, quantity: i.quantity + delta } : i))
+        .map((i) =>
+          i.menuItemId === id
+            ? { ...i, quantity: Math.min(i.quantity + delta, delta > 0 ? maxStock : i.quantity) }
+            : i
+        )
         .filter((i) => i.quantity > 0)
     );
   };
@@ -169,140 +214,221 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
     e.preventDefault();
     if (cart.length === 0 || submitting) return;
 
+    const validatedItems: OrderItem[] = [];
+    let adjusted = false;
+    for (const it of cart) {
+      const live = availableItems.find((m) => m.id === it.menuItemId);
+      if (!live || live.stock <= 0) {
+        adjusted = true;
+        continue;
+      }
+      const qty = Math.min(it.quantity, live.stock);
+      if (qty !== it.quantity || live.price !== it.price) adjusted = true;
+      validatedItems.push({
+        menuItemId: live.id,
+        name: live.name,
+        price: live.price,
+        quantity: qty,
+      });
+    }
+
+    if (validatedItems.length === 0) {
+      setCart([]);
+      setOrderError('Ces plats ne sont plus disponibles.');
+      return;
+    }
+
+    if (adjusted) {
+      setCart(validatedItems);
+      setOrderError('Stock ou prix mis à jour. Vérifiez votre panier et validez à nouveau.');
+      return;
+    }
+
     setSubmitting(true);
     setOrderError(null);
     try {
-      const orderTotal = total;
+      const orderTotal = validatedItems.reduce((s, i) => s + i.price * i.quantity, 0);
       const res = await onSubmitOrder({
-        mode: 'dinein',
         table: selectedTable,
         fallbackTableId: selectedTableId || presetTableId,
         fallbackTableName: selectedTable?.name || presetTableName,
-        deliveryPlace: '',
-        customerName: customerName.trim(),
-        items: cart.map((it) => ({ ...it })),
+        customerName: customerName.trim().slice(0, 80),
+        items: validatedItems,
         paymentMethod: 'cash',
-        notes: notes.trim(),
+        notes: notes.trim().slice(0, 240),
       });
 
       if (res) {
         setCart([]);
         setShowCart(false);
         setNotes('');
-        setSentNotice(
-          `Commande ${res.orderNumber} envoyée (${formatMoney(orderTotal, currency)})`
-        );
+        saveTrackedOrderId(res.orderId);
+        setTrackedOrderId(res.orderId);
+        setSentNotice(`Commande ${res.orderNumber} envoyée (${formatMoney(orderTotal, currency)})`);
       } else {
-        setOrderError("La commande n'a pas pu être envoyée. Réessayez.");
+        setOrderError('Commande non envoyée. Réessayez.');
       }
     } catch (err) {
-      setOrderError(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'envoyer la commande. Vérifiez votre connexion."
-      );
+      setOrderError(err instanceof Error ? err.message : "Erreur d'envoi. Réessayez.");
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
-    <div className="space-y-5 pb-28">
-      {/* Compact confirmation toast after placing order — nothing blocking */}
-      {sentNotice && (
-        <div
-          role="status"
-          className="bg-[#ECFDF5] border border-[#10B981] text-[#065F46] rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3 shadow-sm"
-        >
-          <div className="flex items-center gap-2.5 text-sm font-semibold">
-            <CheckCircle2 className="w-5 h-5 text-[#059669] shrink-0" />
-            <span>{sentNotice}</span>
+  const renderTrackedOrderBanner = () => {
+    if (!trackedOrder) return null;
+    const isNew = trackedOrder.status === 'new';
+    const isAccepted =
+      trackedOrder.status === 'preparing' ||
+      trackedOrder.status === 'ready' ||
+      trackedOrder.status === 'served';
+    const isPaid = trackedOrder.status === 'paid';
+    const isCancelled = trackedOrder.status === 'cancelled';
+
+    const styleClass = isCancelled
+      ? 'bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]'
+      : isNew
+      ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+      : 'bg-[#ECFDF5] border-[#6EE7B7] text-[#065F46]';
+
+    const title = isNew
+      ? 'En attente du caissier…'
+      : isAccepted
+      ? 'Commande acceptée !'
+      : isPaid
+      ? 'Commande livrée & encaissée'
+      : 'Commande annulée';
+
+    const subtitle = isNew
+      ? 'Votre commande est arrivée en caisse.'
+      : isAccepted
+      ? 'La caisse prépare votre commande.'
+      : isPaid
+      ? 'Merci pour votre visite !'
+      : 'Adressez-vous au comptoir si besoin.';
+
+    return (
+      <div
+        role="status"
+        className={`rounded-2xl border px-3 py-2.5 flex items-start justify-between gap-2 ${styleClass}`}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          {isNew ? (
+            <Clock className="w-4 h-4 mt-0.5 shrink-0 animate-pulse" />
+          ) : isCancelled ? (
+            <XCircle className="w-4 h-4 mt-0.5 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0 text-[#059669]" />
+          )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs font-bold">{title}</span>
+              <span className="font-mono text-[11px] font-semibold opacity-80">
+                {trackedOrder.orderNumber}
+              </span>
+              <span className="font-mono text-[11px] font-bold">
+                {formatMoney(trackedOrder.total, currency)}
+              </span>
+            </div>
+            <p className="text-[11px] opacity-90">{subtitle}</p>
           </div>
+        </div>
+        {(isPaid || isCancelled) && (
           <button
             type="button"
-            onClick={() => setSentNotice(null)}
-            className="w-7 h-7 rounded-full hover:bg-[#D1FAE5] flex items-center justify-center shrink-0"
+            onClick={() => {
+              saveTrackedOrderId(null);
+              setTrackedOrderId(null);
+              setTrackedOrder(null);
+            }}
+            className="p-1 rounded-full hover:bg-black/5 shrink-0"
             aria-label="Fermer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-2 pb-16">
+      {renderTrackedOrderBanner()}
+
+      {sentNotice && !trackedOrder && (
+        <div
+          role="status"
+          className="bg-[#ECFDF5] border border-[#10B981] text-[#065F46] rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 text-xs font-semibold"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+            <span className="truncate">{sentNotice}</span>
+          </div>
+          <button type="button" onClick={() => setSentNotice(null)} className="shrink-0" aria-label="Fermer">
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Compact Clean Menu Header */}
-      <div className="bg-white rounded-3xl border border-[#E2E8F0] p-5 sm:p-6 shadow-[0_4px_20px_-6px_rgba(15,23,42,0.05)] space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-          <div className="space-y-1">
-            {(presetTableName || selectedTable?.name) && (
-              <div className="flex items-center gap-2 flex-wrap mb-1">
-                <span className="inline-flex items-center px-3 py-1 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-bold text-[#065F46]">
-                  {presetTableName || selectedTable?.name}
+      {/* Compact menu toolbar */}
+      <div className="bg-white rounded-2xl border border-[#E2E8F0] p-2 sm:p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="px-2 py-0.5 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[11px] font-bold text-[#065F46] shrink-0">
+              {resolvedTableBadge || 'Menu · Commande'}
+            </span>
+            {selectedTable && onCallWaiter && (
+              <button
+                type="button"
+                disabled={callingWaiter || waiterCooldown > 0}
+                onClick={async () => {
+                  setCallingWaiter(true);
+                  try {
+                    await onCallWaiter(selectedTable);
+                    setWaiterCooldown(30);
+                    setSentNotice(`Serveur appelé (${selectedTable.name})`);
+                  } catch {
+                    // ignore
+                  } finally {
+                    setCallingWaiter(false);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border shrink-0 ${
+                  waiterCooldown > 0
+                    ? 'bg-[#ECFDF5] border-[#6EE7B7] text-[#065F46]'
+                    : 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+                }`}
+              >
+                <BellRing className="w-3 h-3" />
+                <span>
+                  {waiterCooldown > 0 ? `${waiterCooldown}s` : callingWaiter ? '…' : 'Serveur'}
                 </span>
-                {selectedTable && onCallWaiter && (
-                  <button
-                    type="button"
-                    disabled={callingWaiter || waiterCooldown > 0}
-                    onClick={async () => {
-                      setCallingWaiter(true);
-                      try {
-                        await onCallWaiter(selectedTable);
-                        setWaiterCooldown(30);
-                        setSentNotice(`Serveur appelé pour ${selectedTable.name} !`);
-                      } catch {
-                        // ignore
-                      } finally {
-                        setCallingWaiter(false);
-                      }
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold transition-all border ${
-                      waiterCooldown > 0
-                        ? 'bg-[#ECFDF5] border-[#6EE7B7] text-[#065F46]'
-                        : 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E] hover:bg-[#FEF3C7]'
-                    }`}
-                  >
-                    <BellRing className="w-3.5 h-3.5" />
-                    <span>
-                      {waiterCooldown > 0
-                        ? `Serveur appelé ✓ (${waiterCooldown}s)`
-                        : callingWaiter
-                        ? 'Appel…'
-                        : 'Appeler un serveur'}
-                    </span>
-                  </button>
-                )}
-              </div>
-            )}
-            <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#065F46] tracking-tight leading-tight">
-              {settings.restaurantName}
-            </h1>
-            {settings.address && (
-              <p className="text-xs sm:text-sm text-[#64748B]">{settings.address}</p>
+              </button>
             )}
           </div>
 
-          <div className="relative w-full sm:w-72 shrink-0">
-            <Search className="w-4 h-4 text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <div className="relative flex-1 min-w-[160px] max-w-xs">
+            <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Rechercher un plat..."
-              className="w-full min-h-[42px] pl-10 pr-4 rounded-full border border-[#CBD5E1] bg-[#F8FAFC] focus:bg-white focus:border-[#059669] outline-none text-sm"
+              placeholder="Rechercher…"
+              className="w-full h-8 pl-8 pr-2.5 rounded-full border border-[#CBD5E1] bg-[#F8FAFC] focus:bg-white focus:border-[#059669] outline-none text-xs"
             />
           </div>
         </div>
 
-        {/* Category Filter */}
         {visibleCategories.length > 0 && (
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pt-1">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
             {(['Tout', ...visibleCategories] as const).map((cat) => (
               <button
                 key={cat}
                 type="button"
                 onClick={() => setCategory(cat)}
-                className={`min-h-[38px] px-4 rounded-full text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-all ${
+                className={`h-8 sm:h-7 px-3 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                   category === cat
-                    ? 'bg-[#059669] text-white shadow-sm'
+                    ? 'bg-[#059669] text-white'
                     : 'bg-[#F1F5F9] text-[#475569] hover:text-[#065F46]'
                 }`}
               >
@@ -313,62 +439,83 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
         )}
       </div>
 
-      {/* Menu List (horizontal rows on mobile, crisp cards on desktop) */}
-      {loading && availableItems.length === 0 ? (
-        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-12 text-center text-sm text-[#64748B] flex flex-col items-center gap-3">
-          <Loader2 className="w-6 h-6 animate-spin text-[#059669]" />
-          <span>Chargement du menu…</span>
+      {/* Menu grid */}
+      {loadError && availableItems.length === 0 ? (
+        <div className="bg-white border border-[#FECACA] rounded-2xl p-6 text-center text-xs text-[#991B1B] flex flex-col items-center gap-2.5">
+          <AlertCircle className="w-6 h-6 text-[#DC2626]" />
+          <p className="font-semibold">{loadError}</p>
+          {onRetryLoad && (
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="h-9 px-4 rounded-full bg-[#059669] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Réessayer</span>
+            </button>
+          )}
+        </div>
+      ) : loading && availableItems.length === 0 ? (
+        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 text-center text-xs text-[#64748B] flex flex-col items-center gap-2">
+          <Loader2 className="w-5 h-5 animate-spin text-[#059669]" />
+          <span>Chargement de la carte…</span>
         </div>
       ) : filteredItems.length === 0 ? (
-        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-12 text-center text-sm text-[#64748B]">
-          {availableItems.length === 0
-            ? menuItems.some((m) => m.available)
-              ? 'Les plats sont momentanément épuisés.'
-              : 'Le menu sera bientôt disponible.'
-            : 'Aucun plat ne correspond à votre recherche.'}
+        <div className="bg-white border border-[#E2E8F0] rounded-2xl p-6 text-center text-xs text-[#64748B] space-y-2">
+          <p>
+            {availableItems.length === 0
+              ? 'Aucun plat disponible pour le moment.'
+              : 'Aucun résultat pour cette recherche.'}
+          </p>
+          {availableItems.length === 0 && onRetryLoad && (
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="h-8 px-3 rounded-full border border-[#CBD5E1] bg-white text-[#1E293B] text-xs font-semibold inline-flex items-center gap-1"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Actualiser</span>
+            </button>
+          )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
           {filteredItems.map((item) => {
             const inCart = cart.find((c) => c.menuItemId === item.id);
-            const displayCat = getDishDisplayCategory(item, dishCategoryLabels);
-
             return (
               <article
                 key={item.id}
-                className={`group bg-white rounded-3xl border overflow-hidden transition-all duration-200 flex flex-row sm:flex-col justify-between p-3 sm:p-0 gap-3 sm:gap-0 ${
-                  inCart
-                    ? 'border-[#059669] shadow-[0_8px_24px_-8px_rgba(5,150,105,0.2)]'
-                    : 'border-[#E2E8F0] shadow-[0_4px_20px_-6px_rgba(15,23,42,0.05)] hover:shadow-[0_12px_28px_-10px_rgba(15,23,42,0.1)]'
+                className={`bg-white rounded-2xl border overflow-hidden flex flex-row sm:flex-col justify-between p-1.5 sm:p-0 gap-2 sm:gap-0 ${
+                  inCart ? 'border-[#059669] ring-1 ring-[#059669]/20' : 'border-[#E2E8F0]'
                 }`}
               >
-                <div className="w-28 h-28 sm:w-full sm:h-auto sm:aspect-[4/3] rounded-2xl sm:rounded-none overflow-hidden bg-[#F1F5F9] shrink-0">
+                <div className="w-20 h-20 sm:w-full sm:h-auto sm:aspect-[16/10] rounded-xl sm:rounded-none overflow-hidden bg-[#F1F5F9] shrink-0">
                   <DishImage
                     src={item.imageUrl}
                     alt={item.name}
-                    category={displayCat}
-                    className="w-full h-full group-hover:scale-105 transition-transform duration-500"
+                    category={item.category}
+                    className="w-full h-full"
                   />
                 </div>
 
-                <div className="flex-1 min-w-0 flex flex-col justify-between sm:p-5 sm:gap-3">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
-                      <span className="truncate">{displayCat}</span>
-                      {item.prepMinutes ? <span className="shrink-0">{item.prepMinutes} min</span> : null}
+                <div className="flex-1 min-w-0 flex flex-col justify-between sm:p-2 sm:gap-1.5">
+                  <div>
+                    <div className="flex items-center justify-between gap-1 text-[10px] text-[#64748B]">
+                      <span className="truncate">{item.category}</span>
+                      {item.prepMinutes ? <span className="shrink-0">{item.prepMinutes}m</span> : null}
                     </div>
-                    <h3 className="font-display text-lg sm:text-xl font-semibold text-[#1E293B] leading-snug line-clamp-2">
+                    <h3 className="font-display text-sm sm:text-base font-semibold text-[#1E293B] leading-tight line-clamp-1">
                       {item.name}
                     </h3>
                     {item.description && (
-                      <p className="text-xs text-[#64748B] line-clamp-2 pt-0.5 leading-relaxed">
+                      <p className="text-[11px] text-[#64748B] line-clamp-1 leading-snug">
                         {item.description}
                       </p>
                     )}
                   </div>
 
-                  <div className="pt-2 sm:pt-0 flex items-center justify-between gap-2">
-                    <span className="font-mono text-base sm:text-lg font-bold text-[#065F46] tabular-nums whitespace-nowrap">
+                  <div className="flex items-center justify-between gap-1.5 pt-1 sm:pt-0">
+                    <span className="font-mono text-sm font-bold text-[#065F46] tabular-nums whitespace-nowrap">
                       {formatMoney(item.price, currency)}
                     </span>
 
@@ -377,18 +524,18 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                         <button
                           type="button"
                           onClick={() => adjustQty(item.id, -1)}
-                          className="w-8 h-8 rounded-full bg-white text-[#065F46] flex items-center justify-center shadow-xs"
+                          className="w-8 h-8 sm:w-7 sm:h-7 rounded-full bg-white text-[#065F46] flex items-center justify-center"
                           aria-label="Retirer"
                         >
                           <Minus className="w-3.5 h-3.5" />
                         </button>
-                        <span className="font-mono text-sm font-bold text-[#065F46] w-5 text-center tabular-nums">
+                        <span className="font-mono text-xs font-bold text-[#065F46] w-5 text-center tabular-nums">
                           {inCart.quantity}
                         </span>
                         <button
                           type="button"
                           onClick={() => adjustQty(item.id, 1)}
-                          className="w-8 h-8 rounded-full bg-[#059669] text-white flex items-center justify-center shadow-xs"
+                          className="w-8 h-8 sm:w-7 sm:h-7 rounded-full bg-[#059669] text-white flex items-center justify-center"
                           aria-label="Ajouter"
                         >
                           <Plus className="w-3.5 h-3.5" />
@@ -398,9 +545,9 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                       <button
                         type="button"
                         onClick={() => addItem(item)}
-                        className="min-h-[38px] px-4 rounded-full bg-[#059669] text-white text-xs sm:text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center gap-1 shadow-xs shrink-0"
+                        className="h-9 sm:h-8 px-3 rounded-full bg-[#059669] text-white text-xs font-semibold hover:bg-[#047857] flex items-center gap-1 shrink-0"
                       >
-                        <Plus className="w-4 h-4" />
+                        <Plus className="w-3.5 h-3.5" />
                         <span>Ajouter</span>
                       </button>
                     )}
@@ -414,95 +561,91 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
 
       {/* Floating Cart Button */}
       {cartCount > 0 && (
-        <div className="no-print fixed bottom-4 sm:bottom-6 pb-safe left-4 right-4 z-40 flex justify-center pointer-events-none">
+        <div className="no-print fixed bottom-2 pb-safe left-2 right-2 z-40 flex justify-center pointer-events-none">
           <button
             type="button"
             onClick={() => {
               setOrderError(null);
               setShowCart(true);
             }}
-            className="pointer-events-auto w-full max-w-md min-h-[58px] px-6 rounded-full bg-[#059669] text-white shadow-[0_14px_30px_-8px_rgba(5,150,105,0.5)] flex items-center justify-between gap-4 hover:bg-[#047857] transition-all"
+            className="pointer-events-auto w-full max-w-md h-12 px-4 rounded-full bg-[#059669] text-white shadow-lg flex items-center justify-between gap-3 hover:bg-[#047857]"
           >
-            <span className="flex items-center gap-3 text-sm font-semibold">
-              <span className="w-7 h-7 rounded-full bg-white text-[#059669] flex items-center justify-center font-mono text-xs font-bold tabular-nums">
+            <span className="flex items-center gap-2 text-xs font-semibold">
+              <span className="w-6 h-6 rounded-full bg-white text-[#059669] flex items-center justify-center font-mono text-xs font-bold tabular-nums">
                 {cartCount}
               </span>
-              <span>Commander</span>
+              <span>Passer la commande</span>
             </span>
-            <span className="font-mono text-base font-bold tabular-nums">
+            <span className="font-mono text-sm font-bold tabular-nums">
               {formatMoney(total, currency)}
             </span>
           </button>
         </div>
       )}
 
-      {/* Simple Checkout Sheet */}
+      {/* Compact Checkout Sheet */}
       {showCart && (
-        <div className="no-print fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/30 backdrop-blur-xs p-0 sm:p-4">
+        <div className="no-print fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/30 backdrop-blur-xs p-0 sm:p-3">
           <form
             onSubmit={handleConfirm}
-            className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden max-h-[92vh] flex flex-col shadow-2xl border border-[#E2E8F0]"
+            className="w-full max-w-md bg-white rounded-t-2xl sm:rounded-2xl overflow-hidden max-h-[92vh] flex flex-col shadow-xl border border-[#E2E8F0]"
           >
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#F1F5F9]">
-              <h2 className="font-display text-2xl font-semibold text-[#1E293B]">Ma commande</h2>
+            <div className="flex items-center justify-between px-3 py-2.5 border-b border-[#F1F5F9]">
+              <h2 className="font-display text-lg font-semibold text-[#1E293B]">Ma commande</h2>
               <button
                 type="button"
                 onClick={() => setShowCart(false)}
-                className="w-9 h-9 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                className="w-7 h-7 rounded-full bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
                 aria-label="Fermer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 space-y-5">
-              {/* Items */}
-              <div className="space-y-3">
+            <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+              <div className="divide-y divide-[#F1F5F9]">
                 {cart.map((item) => (
-                  <div key={item.menuItemId} className="flex items-center justify-between gap-3 pb-3 border-b border-[#F1F5F9]">
+                  <div key={item.menuItemId} className="flex items-center justify-between gap-2 py-1.5">
                     <div className="min-w-0">
-                      <div className="text-sm font-semibold text-[#1E293B] truncate">{item.name}</div>
-                      <div className="font-mono text-xs text-[#059669] tabular-nums">
+                      <div className="text-xs font-semibold text-[#1E293B] truncate">{item.name}</div>
+                      <div className="font-mono text-[11px] text-[#059669] tabular-nums">
                         {formatMoney(item.price * item.quantity, currency)}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
                         onClick={() => adjustQty(item.menuItemId, -1)}
-                        className="w-8 h-8 rounded-full border border-[#CBD5E1] flex items-center justify-center text-[#334155]"
+                        className="w-7 h-7 rounded-full border border-[#CBD5E1] flex items-center justify-center text-[#334155]"
                       >
-                        <Minus className="w-3.5 h-3.5" />
+                        <Minus className="w-3 h-3" />
                       </button>
-                      <span className="font-mono text-sm font-bold w-5 text-center tabular-nums">
+                      <span className="font-mono text-xs font-bold w-5 text-center tabular-nums">
                         {item.quantity}
                       </span>
                       <button
                         type="button"
                         onClick={() => adjustQty(item.menuItemId, 1)}
-                        className="w-8 h-8 rounded-full bg-[#059669] text-white flex items-center justify-center"
+                        className="w-7 h-7 rounded-full bg-[#059669] text-white flex items-center justify-center"
                       >
-                        <Plus className="w-3.5 h-3.5" />
+                        <Plus className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
                 ))}
               </div>
 
-              {/* Table selection (locked display if opened from a table QR) */}
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#475569]">
-                  Table
-                </label>
-                {presetTableId && (presetTableName || selectedTable?.name) ? (
-                  <div className="w-full min-h-[46px] px-4 rounded-2xl border border-[#A7F3D0] bg-[#ECFDF5] text-sm font-bold text-[#065F46] flex items-center">
-                    {presetTableName || selectedTable?.name}
+              <div>
+                <label className="block text-[11px] font-medium text-[#475569] mb-1">Table</label>
+                {presetTableId && resolvedTableBadge ? (
+                  <div className="w-full h-9 px-3 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] text-xs font-bold text-[#065F46] flex items-center">
+                    {resolvedTableBadge}
                   </div>
                 ) : (
                   <select
                     value={selectedTableId}
                     onChange={(e) => setSelectedTableId(e.target.value)}
-                    className="w-full min-h-[46px] px-4 rounded-2xl border border-[#CBD5E1] bg-white text-sm text-[#1E293B]"
+                    className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B]"
                   >
                     <option value="">Comptoir</option>
                     {[...tables].sort((a, b) => a.number - b.number).map((t) => (
@@ -514,50 +657,54 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                 )}
               </div>
 
-              {/* Payment method (Cash only) */}
-              <div className="flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-semibold text-[#065F46]">
-                <Banknote className="w-4 h-4 text-[#059669] shrink-0" />
-                <span>Paiement en espèces uniquement (à la table ou à la caisse)</span>
+              <div className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-[11px] font-semibold text-[#065F46]">
+                <Banknote className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                <span>Paiement en espèces à la livraison</span>
               </div>
 
-              {/* Optional fields (never required) */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 <input
                   type="text"
+                  maxLength={80}
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
                   placeholder="Nom (facultatif)"
-                  className="w-full min-h-[44px] px-4 rounded-2xl border border-[#CBD5E1] bg-white text-sm"
+                  className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] bg-white text-xs"
                 />
                 <input
                   type="text"
+                  maxLength={240}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Précision (facultatif)"
-                  className="w-full min-h-[44px] px-4 rounded-2xl border border-[#CBD5E1] bg-white text-sm"
+                  placeholder="Note (facultatif)"
+                  className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] bg-white text-xs"
                 />
               </div>
             </div>
 
-            <div className="p-6 bg-[#F8FAFC] border-t border-[#E2E8F0] space-y-3">
+            <div className="p-3 pb-safe bg-[#F8FAFC] border-t border-[#E2E8F0] space-y-2">
               {orderError && (
-                <div className="text-xs font-medium text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-3 py-2.5 rounded-xl">
+                <div className="text-[11px] font-medium text-[#B91C1C] bg-[#FEF2F2] border border-[#FECACA] px-2.5 py-1.5 rounded-lg">
                   {orderError}
                 </div>
               )}
-              <div className="flex items-center justify-between text-base font-bold text-[#1E293B]">
+              <div className="flex items-center justify-between text-sm font-bold text-[#1E293B]">
                 <span>Total</span>
-                <span className="font-mono text-xl text-[#065F46] tabular-nums">
+                <span className="font-mono text-base text-[#065F46] tabular-nums">
                   {formatMoney(total, currency)}
                 </span>
               </div>
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full min-h-[52px] rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                className="w-full h-11 rounded-full bg-[#059669] text-white text-sm font-semibold hover:bg-[#047857] flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                <ShoppingBag className="w-4 h-4" />
-                <span>{submitting ? 'Envoi...' : 'Confirmer la commande'}</span>
+                {submitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <ShoppingBag className="w-4 h-4" />
+                )}
+                <span>{submitting ? 'Envoi…' : 'Envoyer la commande'}</span>
               </button>
             </div>
           </form>

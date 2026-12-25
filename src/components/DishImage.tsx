@@ -3,6 +3,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { UtensilsCrossed } from 'lucide-react';
 import type { MenuCategory } from '../types';
 import { db } from '../lib/firebase';
+import { resolveLegacyDishImageUrl } from '../lib/constants';
 import {
   extractDishImageId,
   getCachedDishImage,
@@ -33,7 +34,7 @@ export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plat
     if (isDishImageRef(src)) {
       return getCachedDishImage(extractDishImageId(src));
     }
-    return src;
+    return resolveLegacyDishImageUrl(src);
   });
 
   useEffect(() => {
@@ -44,7 +45,7 @@ export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plat
     }
 
     if (!isDishImageRef(src)) {
-      setResolvedSrc(src);
+      setResolvedSrc(resolveLegacyDishImageUrl(src));
       return;
     }
 
