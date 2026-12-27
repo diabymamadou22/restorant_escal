@@ -7,6 +7,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Phone,
   ShoppingBag,
   Store,
   Wifi,
@@ -1579,6 +1580,11 @@ function RestaurantApp() {
   }
 
   if (tenantId && tenantStatus === 'suspended') {
+    const adminPhones = [
+      { label: '00223 90 07 03 21', href: 'tel:+22390070321' },
+      { label: '00223 60 76 32 88', href: 'tel:+22360763288' },
+      { label: '00223 67 34 32 67', href: 'tel:+22367343267' },
+    ];
     return (
       <div className="min-h-screen bg-[#F4F7F5] flex items-center justify-center p-4">
         <div className="bg-white border border-[#FDE68A] rounded-3xl p-6 max-w-sm w-full text-center shadow-sm space-y-4">
@@ -1592,6 +1598,21 @@ function RestaurantApp() {
             <p className="text-sm text-[#64748B]">
               L’accès à cet espace est temporairement désactivé. Contactez l’administrateur de la plateforme.
             </p>
+          </div>
+          <div className="pt-2 border-t border-[#F1F5F9] space-y-2">
+            <p className="text-xs font-semibold text-[#475569]">Appeler l’administrateur :</p>
+            <div className="space-y-2">
+              {adminPhones.map((phone) => (
+                <a
+                  key={phone.href}
+                  href={phone.href}
+                  className="w-full h-11 px-4 rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] font-mono text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Phone className="w-4 h-4 text-[#059669] shrink-0" />
+                  <span>{phone.label}</span>
+                </a>
+              ))}
+            </div>
           </div>
         </div>
       </div>
