@@ -1,17 +1,27 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Delete, Lock, X } from 'lucide-react';
+import { Delete, Loader2, Lock, X } from 'lucide-react';
 import type { AccessRole, CashierAccount } from '../types';
 import { PASSCODE_LENGTH, verifyPasscodeWithIdentity } from '../lib/passcodes';
+import { useTenantId } from '../lib/TenantContext';
 
 interface PasscodeModalProps {
   cashiers?: CashierAccount[];
+  syncedHashes?: { admin?: string; cashier?: string };
+  loadingConfig?: boolean;
   onSuccess: (role: AccessRole, cashierName?: string) => void;
   onClose: () => void;
 }
 
 const DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-export const PasscodeModal: React.FC<PasscodeModalProps> = ({ cashiers, onSuccess, onClose }) => {
+export const PasscodeModal: React.FC<PasscodeModalProps> = ({
+  cashiers,
+  syncedHashes,
+  loadingConfig = false,
+  onSuccess,
+  onClose,
+}) => {
+  const tenantId = useTenantId();
   const [code, setCode] = useState('');
   const [error, setError] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -24,7 +34,7 @@ export const PasscodeModal: React.FC<PasscodeModalProps> = ({ cashiers, onSucces
 
   const verify = useCallback(
     (value: string) => {
-      const match = verifyPasscodeWithIdentity(value, cashiers);
+      const match = verifyPasscodeWithIdentity(value, cashiers, tenantId, syncedHashes);
       if (match) {
         setError(false);
         onSuccess(match.role, match.cashierName);
@@ -34,11 +44,12 @@ export const PasscodeModal: React.FC<PasscodeModalProps> = ({ cashiers, onSucces
         timerRef.current = window.setTimeout(() => setCode(''), 300);
       }
     },
-    [cashiers, onSuccess]
+    [cashiers, onSuccess, syncedHashes, tenantId]
   );
 
   const appendDigit = useCallback(
     (digit: string) => {
+      if (loadingConfig) return;
       setError(false);
       setCode((prev) => {
         if (prev.length >= PASSCODE_LENGTH) return prev;
@@ -50,7 +61,7 @@ export const PasscodeModal: React.FC<PasscodeModalProps> = ({ cashiers, onSucces
         return next;
       });
     },
-    [verify]
+    [loadingConfig, verify]
   );
 
   const removeDigit = useCallback(() => {
@@ -99,8 +110,15 @@ export const PasscodeModal: React.FC<PasscodeModalProps> = ({ cashiers, onSucces
               );
             })}
           </div>
-          <div className="h-4">
-            {error && <p className="text-[11px] font-medium text-[#DC2626]">Incorrect</p>}
+          <div className="h-4 flex items-center justify-center">
+            {loadingConfig ? (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B]">
+                <Loader2 className="w-3 h-3 animate-spin text-[#059669]" />
+                Chargement…
+              </span>
+            ) : error ? (
+              <p className="text-[11px] font-medium text-[#DC2626]">Incorrect</p>
+            ) : null}
           </div>
         </div>
 

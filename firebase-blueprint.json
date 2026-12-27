@@ -229,6 +229,32 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["label", "category", "amount", "date", "createdBy", "createdAt", "updatedAt"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Platform-level configuration holding the hashed Super Admin PIN.",
+      "type": "object",
+      "properties": {
+        "superAdminPinHash": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["superAdminPinHash", "updatedAt"]
+    },
+    "Restaurant": {
+      "title": "Restaurant",
+      "description": "Tenant restaurant registry record for isolated multi-restaurant hosting.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9][a-z0-9\\-]*[a-z0-9]$" },
+        "currency": { "type": "string", "enum": ["EUR", "USD", "CHF", "XOF"] },
+        "active": { "type": "boolean" },
+        "address": { "type": "string", "maxLength": 160 },
+        "wifiName": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "currency", "active", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -291,6 +317,42 @@
     "/expenses/{expenseId}": {
       "schema": "Expense",
       "description": "Operating expenses synced in real time for net profit tracking."
+    },
+    "/platformConfig/{configId}": {
+      "schema": "PlatformConfig",
+      "description": "Super Admin configuration for the multi-restaurant platform."
+    },
+    "/restaurants/{restaurantId}": {
+      "schema": "Restaurant",
+      "description": "Multi-restaurant tenant registry documents."
+    },
+    "/restaurants/{restaurantId}/menuItems/{itemId}": {
+      "schema": "MenuItem",
+      "description": "Isolated menu catalog for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/menuImages/{imageId}": {
+      "schema": "MenuImage",
+      "description": "Isolated compressed dish images for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/diningTables/{tableId}": {
+      "schema": "DiningTable",
+      "description": "Isolated dining tables and QR destinations for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Isolated orders for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/invoices/{invoiceId}": {
+      "schema": "Invoice",
+      "description": "Isolated receipts/invoices for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/expenses/{expenseId}": {
+      "schema": "Expense",
+      "description": "Isolated operating expenses for a tenant restaurant."
+    },
+    "/restaurants/{restaurantId}/settings/{settingId}": {
+      "schema": "RestaurantSettings",
+      "description": "Isolated settings and app_config for a tenant restaurant."
     }
   }
 }

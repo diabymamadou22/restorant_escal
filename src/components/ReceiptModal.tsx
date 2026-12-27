@@ -116,12 +116,6 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ invoice, order, sett
             )}
 
             <div className="pt-2 space-y-1">
-              {settings.taxRate > 0 && invoice.taxAmount > 0 && (
-                <div className="flex justify-between text-[#64748B] text-[10px]">
-                  <span>TVA ({settings.taxRate}%)</span>
-                  <span className="font-mono tabular-nums">{formatMoney(invoice.taxAmount, currency)}</span>
-                </div>
-              )}
               {invoice.discount > 0 && (
                 <div className="flex justify-between text-[#059669] text-[10px]">
                   <span>Remise</span>

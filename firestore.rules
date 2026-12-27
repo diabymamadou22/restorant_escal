@@ -341,5 +341,180 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'category', 'amount', 'date', 'note', 'updatedAt']);
       allow delete: if isValidId(expenseId);
     }
+
+    // --- Multi-Restaurant Isolated Space (does NOT affect existing root restaurant) ---
+
+    function isValidRestaurantId(id) {
+      return id is string
+        && id.size() >= 2
+        && id.size() <= 40
+        && id.matches('^[a-z0-9][a-z0-9\\-]*[a-z0-9]$')
+        && !(id in ['admin', 'caisse', 'menu', 'staff', 'equipe', 'superadmin', 'default', 'api', 'new', 'login']);
+    }
+
+    function isValidPlatformConfig(data) {
+      return data.keys().hasAll(['superAdminPinHash', 'updatedAt'])
+        && data.keys().hasOnly(['superAdminPinHash', 'updatedAt'])
+        && data.superAdminPinHash is string && data.superAdminPinHash.matches('^[a-fA-F0-9]{64}$')
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidRestaurant(data) {
+      return data.keys().hasAll(['name', 'slug', 'currency', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'currency', 'active', 'address', 'wifiName', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.slug is string && isValidRestaurantId(data.slug)
+        && data.currency in ['EUR', 'USD', 'CHF', 'XOF']
+        && data.active is bool
+        && isOptionalString(data, 'address', 160)
+        && isOptionalString(data, 'wifiName', 60)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function tenantExists(restaurantId) {
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId));
+    }
+
+    function tenantActive(restaurantId) {
+      return get(/databases/$(database)/documents/restaurants/$(restaurantId)).data.active == true;
+    }
+
+    match /platformConfig/{configId} {
+      allow get: if configId == 'main';
+      allow list: if false;
+      allow create, update: if configId == 'main'
+        && isValidPlatformConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /restaurants/{restaurantId} {
+      allow get: if isValidRestaurantId(restaurantId);
+      allow list: if resource.data.active in [true, false];
+      allow create: if isValidRestaurantId(restaurantId)
+        && isValidRestaurant(incoming())
+        && incoming().slug == restaurantId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidRestaurantId(restaurantId)
+        && isValidRestaurant(incoming())
+        && incoming().slug == existing().slug
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'currency', 'active', 'address', 'wifiName', 'updatedAt']);
+      allow delete: if false;
+
+      match /menuItems/{itemId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(itemId);
+        allow list: if resource.data.available in [true, false];
+        allow create, update: if isValidRestaurantId(restaurantId) && isValidId(itemId)
+          && isValidMenuItem(incoming())
+          && incoming().updatedAt == request.time
+          && tenantActive(restaurantId);
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(itemId)
+          && tenantActive(restaurantId);
+      }
+
+      match /menuImages/{imageId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(imageId);
+        allow list: if resource.data.mimeType in ['image/jpeg', 'image/webp', 'image/png'];
+        allow create, update: if isValidRestaurantId(restaurantId) && isValidId(imageId)
+          && isValidMenuImage(incoming())
+          && incoming().updatedAt == request.time
+          && tenantActive(restaurantId);
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(imageId)
+          && tenantActive(restaurantId);
+      }
+
+      match /diningTables/{tableId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(tableId);
+        allow list: if resource.data.status in ['free', 'occupied', 'bill'];
+        allow create, update: if isValidRestaurantId(restaurantId) && isValidId(tableId)
+          && isValidDiningTable(incoming())
+          && incoming().updatedAt == request.time
+          && tenantActive(restaurantId);
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(tableId)
+          && tenantActive(restaurantId);
+      }
+
+      match /orders/{orderId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(orderId);
+        allow list: if resource.data.status in ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled'];
+        allow create: if isValidRestaurantId(restaurantId) && isValidId(orderId)
+          && isValidOrder(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().status == 'new'
+          && tenantActive(restaurantId);
+        allow update: if isValidRestaurantId(restaurantId) && isValidId(orderId)
+          && isValidOrder(incoming())
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && !(existing().status in ['paid', 'cancelled'])
+          && tenantActive(restaurantId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentMethod', 'discount', 'total', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['items', 'subtotal', 'taxAmount', 'discount', 'total', 'notes', 'updatedAt'])
+          );
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(orderId)
+          && existing().status in ['paid', 'cancelled']
+          && tenantExists(restaurantId);
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(invoiceId);
+        allow list: if resource.data.total >= 0;
+        allow create: if isValidRestaurantId(restaurantId) && isValidId(invoiceId)
+          && isValidInvoice(incoming())
+          && incoming().issuedAt == request.time
+          && tenantActive(restaurantId)
+          && exists(/databases/$(database)/documents/restaurants/$(restaurantId)/orders/$(incoming().orderId));
+        allow update: if false;
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(invoiceId)
+          && tenantExists(restaurantId);
+      }
+
+      match /expenses/{expenseId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(expenseId);
+        allow list: if resource.data.amount >= 0;
+        allow create: if isValidRestaurantId(restaurantId) && isValidId(expenseId)
+          && isValidExpense(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && tenantActive(restaurantId);
+        allow update: if isValidRestaurantId(restaurantId) && isValidId(expenseId)
+          && isValidExpense(incoming())
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && tenantActive(restaurantId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'category', 'amount', 'date', 'note', 'updatedAt']);
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(expenseId)
+          && tenantExists(restaurantId);
+      }
+
+      match /settings/{settingId} {
+        allow get: if isValidRestaurantId(restaurantId) && isValidId(settingId);
+        allow list: if resource.data.taxRate >= 0;
+        allow create: if isValidRestaurantId(restaurantId) && isValidId(settingId)
+          && incoming().updatedAt == request.time
+          && (
+            (settingId == 'app_config' && isValidAppConfig(incoming())) ||
+            (settingId != 'app_config' && isValidSettings(incoming()))
+          )
+          && existsAfter(/databases/$(database)/documents/restaurants/$(restaurantId));
+        allow update: if isValidRestaurantId(restaurantId) && isValidId(settingId)
+          && incoming().updatedAt == request.time
+          && (
+            (settingId == 'app_config' && isValidAppConfig(incoming())) ||
+            (settingId != 'app_config' && isValidSettings(incoming()))
+          )
+          && tenantExists(restaurantId);
+        allow delete: if false;
+      }
+    }
   }
 }

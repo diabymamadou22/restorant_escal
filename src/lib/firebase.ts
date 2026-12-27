@@ -5,8 +5,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -15,27 +14,20 @@ const app = initializeApp(firebaseConfig);
 
 function createFirestoreClient(): Firestore {
   try {
+    // Use memoryLocalCache to prevent the Firestore 13.x multi-tab IndexedDB
+    // WatchChangeAggregator TargetState assertion crash (ID: ca9 / b815) when
+    // multiple tabs, preview iframes, or reloads share a target table.
     return initializeFirestore(
       app,
       {
         experimentalAutoDetectLongPolling: true,
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+        localCache: memoryLocalCache(),
       },
       firebaseConfig.firestoreDatabaseId
     );
   } catch (err) {
-    console.warn('Persistent Firestore cache unavailable, using memory cache:', err);
-    try {
-      return initializeFirestore(
-        app,
-        { experimentalAutoDetectLongPolling: true },
-        firebaseConfig.firestoreDatabaseId
-      );
-    } catch {
-      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-    }
+    console.warn('Custom Firestore init unavailable, using default instance:', err);
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
 }
 
@@ -87,19 +79,29 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
+let lastReconnectAt = 0;
+let reconnectPromise: Promise<void> | null = null;
+
 export async function reconnectFirestore(): Promise<void> {
-  try {
-    await enableNetwork(db);
-  } catch (err) {
-    console.warn('Firestore reconnect skipped:', err);
-  }
+  const now = Date.now();
+  if (reconnectPromise) return reconnectPromise;
+  if (now - lastReconnectAt < 4000) return;
+  lastReconnectAt = now;
+  reconnectPromise = enableNetwork(db)
+    .catch((err) => {
+      console.warn('Firestore reconnect skipped:', err);
+    })
+    .finally(() => {
+      reconnectPromise = null;
+    });
+  return reconnectPromise;
 }
 
 /**
- * With persistentLocalCache enabled, Firestore saves mutations to IndexedDB
- * immediately, but the returned Promise only resolves once the server ACKs it.
- * When offline (or on a dead connection), we let the write stay queued in
- * IndexedDB so the UI responds immediately and syncs automatically later.
+ * Firestore applies mutations to its local cache immediately, while the
+ * returned Promise resolves once the server ACKs the write. When offline (or
+ * on a slow/dead connection), we let the write stay queued in memory so the
+ * UI responds immediately and syncs automatically on reconnect.
  */
 export async function commitOfflineSafe(
   writePromise: Promise<unknown>,

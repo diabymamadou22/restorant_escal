@@ -131,3 +131,15 @@ export type AccessRole = 'admin' | 'cashier';
 export type AppView = 'menu' | 'cashier' | 'admin';
 
 export type AdminTab = 'orders' | 'expenses' | 'places' | 'inventory' | 'settings';
+
+export interface RestaurantRecord {
+  id: string;
+  name: string;
+  slug: string;
+  currency: CurrencyCode;
+  active: boolean;
+  address?: string;
+  wifiName?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}

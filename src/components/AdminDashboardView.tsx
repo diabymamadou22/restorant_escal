@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   Ban,
+  Building2,
   CheckCircle2,
   Clock,
   Download,
@@ -46,6 +47,7 @@ import { formatMoney, formatPriceInput, formatTime, PAYMENT_LABELS } from '../li
 import { toDateOrNull } from '../lib/firebase';
 import type { CategoryItem } from '../lib/categories';
 import { DEFAULT_CASHIER_PIN, hashPasscode, setRolePasscode } from '../lib/passcodes';
+import { useTenantId } from '../lib/TenantContext';
 import {
   downloadSalesCsv,
   filterInvoicesByPeriod,
@@ -106,6 +108,7 @@ interface AdminDashboardViewProps {
   ) => Promise<{ ok: boolean; synced?: boolean; error?: string }>;
   onDeleteCashier: (id: string) => Promise<{ ok: boolean; synced?: boolean; error?: string }>;
   onViewReceipt: (invoice: Invoice, order?: Order) => void;
+  onOpenSuperAdmin?: () => void;
 }
 
 const ADMIN_TABS: Array<{ id: AdminTab; label: string; shortLabel: string; icon: React.ReactNode }> = [
@@ -159,7 +162,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onUpdateCashier,
   onDeleteCashier,
   onViewReceipt,
+  onOpenSuperAdmin,
 }) => {
+  const tenantId = useTenantId();
   const currency = settings.currency || 'XOF';
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -187,7 +192,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const [restName, setRestName] = useState(settings.restaurantName);
   const [restCurrency, setRestCurrency] = useState<CurrencyCode>(settings.currency || 'XOF');
-  const [restTax, setRestTax] = useState(String(settings.taxRate ?? 0));
   const [restAddress, setRestAddress] = useState(settings.address || '');
   const [restWifi, setRestWifi] = useState(settings.wifiName || '');
   const [savingSettings, setSavingSettings] = useState(false);
@@ -197,13 +201,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     if (savingSettings) return;
     setRestName(settings.restaurantName);
     setRestCurrency(settings.currency || 'XOF');
-    setRestTax(String(settings.taxRate ?? 0));
     setRestAddress(settings.address || '');
     setRestWifi(settings.wifiName || '');
   }, [
     settings.restaurantName,
     settings.currency,
-    settings.taxRate,
     settings.address,
     settings.wifiName,
     savingSettings,
@@ -471,18 +473,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setSettingsMsg({ type: 'err', text: 'Nom requis.' });
       return;
     }
-    const parsedTax = Number(restTax.trim().replace(',', '.'));
-    if (!Number.isFinite(parsedTax) || parsedTax < 0 || parsedTax > 50) {
-      setSettingsMsg({ type: 'err', text: 'TVA : 0 à 50 %.' });
-      return;
-    }
     setSavingSettings(true);
     setSettingsMsg(null);
     try {
       await onUpdateSettings({
         restaurantName: cleanName.slice(0, 60),
         currency: restCurrency,
-        taxRate: parsedTax,
+        taxRate: 0,
         address: restAddress.trim().slice(0, 120),
         wifiName: restWifi.trim().slice(0, 60),
       });
@@ -509,7 +506,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       return;
     }
     try {
-      setRolePasscode('admin', clean);
+      setRolePasscode('admin', clean, tenantId);
       const synced = onSyncPins ? await onSyncPins('admin', clean) : false;
       setAdminPinInput('');
       setAdminPinFeedback({
@@ -1427,32 +1424,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">Devise</label>
-                  <select
-                    value={restCurrency}
-                    onChange={(e) => setRestCurrency(e.target.value as CurrencyCode)}
-                    className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B]"
-                  >
-                    <option value="XOF">CFA (XOF)</option>
-                    <option value="EUR">Euro (EUR)</option>
-                    <option value="USD">Dollar (USD)</option>
-                    <option value="CHF">CHF</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">TVA (%)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="50"
-                    step="0.5"
-                    value={restTax}
-                    onChange={(e) => setRestTax(e.target.value)}
-                    className="w-full h-9 px-3 rounded-xl border border-[#CBD5E1] font-mono text-xs text-[#1E293B]"
-                  />
-                </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#475569] mb-1">Devise</label>
+                <select
+                  value={restCurrency}
+                  onChange={(e) => setRestCurrency(e.target.value as CurrencyCode)}
+                  className="w-full h-9 px-2.5 rounded-xl border border-[#CBD5E1] bg-white text-xs text-[#1E293B]"
+                >
+                  <option value="XOF">CFA (XOF)</option>
+                  <option value="EUR">Euro (EUR)</option>
+                  <option value="USD">Dollar (USD)</option>
+                  <option value="CHF">CHF</option>
+                </select>
               </div>
 
               <div>
@@ -1822,6 +1805,32 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               onDeleteCategory={onDeleteCategory}
             />
           </div>
+
+          {onOpenSuperAdmin && !tenantId && (
+            <div className="lg:col-span-2 bg-white border border-[#A7F3D0] rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-full bg-[#ECFDF5] text-[#059669] flex items-center justify-center shrink-0">
+                  <Building2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="font-display text-base font-semibold text-[#1E293B]">
+                    Multi-Restaurants (Super Admin)
+                  </h2>
+                  <p className="text-[11px] text-[#64748B]">
+                    Créez, activez ou suspendez vos autres restaurants sur le même domaine Vercel.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenSuperAdmin}
+                className="h-9 px-4 rounded-full bg-[#065F46] hover:bg-[#064E3B] text-white text-xs font-semibold shrink-0 inline-flex items-center justify-center gap-1.5"
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span>Gérer mes restaurants</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

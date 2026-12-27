@@ -1,4 +1,5 @@
 import type { AccessRole, CashierAccount } from '../types';
+import { tenantStorageKey } from './tenant';
 
 export const PASSCODE_LENGTH = 5;
 const PASSCODE_SALT = 'table-et-feu:';
@@ -79,7 +80,7 @@ export function hashPasscode(pin: string): string {
   return sha256Hex(`${PASSCODE_SALT}${pin}`);
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
@@ -88,7 +89,7 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-// Existing owner admin hash preserved intact
+// Existing owner admin hash preserved intact for legacy root restaurant only
 const DEFAULT_ADMIN_HASH = '1b3cd4d413addac49d0a83064791fda950f3f0a65d71f29cf07acaf6d7827a9f';
 export const DEFAULT_CASHIER_PIN = '11223';
 
@@ -97,10 +98,18 @@ interface StoredHashes {
   cashier?: string;
 }
 
-function loadStoredHashes(): StoredHashes {
+function getHashesKey(tenantId?: string | null): string {
+  return tenantStorageKey(STORAGE_KEY, tenantId);
+}
+
+function getCashiersKey(tenantId?: string | null): string {
+  return tenantStorageKey(CASHIERS_STORAGE_KEY, tenantId);
+}
+
+function loadStoredHashes(tenantId?: string | null): StoredHashes {
   try {
     if (typeof window === 'undefined') return {};
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(getHashesKey(tenantId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as StoredHashes;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -123,10 +132,10 @@ function isValidCashierEntry(val: unknown): val is CashierAccount {
   );
 }
 
-export function loadCashiers(): CashierAccount[] {
+export function loadCashiers(tenantId?: string | null): CashierAccount[] {
   try {
     if (typeof window === 'undefined') return [];
-    const raw = window.localStorage.getItem(CASHIERS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getCashiersKey(tenantId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -140,10 +149,10 @@ export function loadCashiers(): CashierAccount[] {
   }
 }
 
-export function saveCashiers(list: CashierAccount[]): void {
+export function saveCashiers(list: CashierAccount[], tenantId?: string | null): void {
   try {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(CASHIERS_STORAGE_KEY, JSON.stringify(list));
+      window.localStorage.setItem(getCashiersKey(tenantId), JSON.stringify(list));
     }
   } catch {
     // ignore storage errors
@@ -165,28 +174,29 @@ export function parseSyncedCashiers(jsonStr?: string): CashierAccount[] | null {
   }
 }
 
-export function getRoleHashes(): Record<AccessRole, string> {
-  const stored = loadStoredHashes();
+export function getRoleHashes(tenantId?: string | null): Record<AccessRole, string> {
+  const stored = loadStoredHashes(tenantId);
   return {
-    admin: stored.admin || DEFAULT_ADMIN_HASH,
+    // Tenant restaurants strictly use their own synced adminPinHash (never the legacy owner hash)
+    admin: stored.admin || (tenantId ? '' : DEFAULT_ADMIN_HASH),
     cashier: stored.cashier || hashPasscode(DEFAULT_CASHIER_PIN),
   };
 }
 
-export function isUsingDefaultPin(role: 'cashier'): boolean {
-  const stored = loadStoredHashes();
+export function isUsingDefaultPin(role: 'cashier', tenantId?: string | null): boolean {
+  const stored = loadStoredHashes(tenantId);
   return !stored[role];
 }
 
-export function setRolePasscode(role: AccessRole, newPin: string): void {
+export function setRolePasscode(role: AccessRole, newPin: string, tenantId?: string | null): void {
   if (!/^\d{5}$/.test(newPin)) {
     throw new Error('Le code doit contenir exactement 5 chiffres.');
   }
-  const stored = loadStoredHashes();
+  const stored = loadStoredHashes(tenantId);
   stored[role] = hashPasscode(newPin);
   try {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+      window.localStorage.setItem(getHashesKey(tenantId), JSON.stringify(stored));
     }
   } catch {
     throw new Error("Impossible d'enregistrer le code sur cet appareil.");
@@ -201,16 +211,21 @@ export interface PasscodeMatch {
 
 export function verifyPasscodeWithIdentity(
   pin: string,
-  cashiersList?: CashierAccount[]
+  cashiersList?: CashierAccount[],
+  tenantId?: string | null,
+  overrideHashes?: { admin?: string; cashier?: string }
 ): PasscodeMatch | null {
   if (!/^\d{5}$/.test(pin)) return null;
   const digest = hashPasscode(pin);
-  const hashes = getRoleHashes();
-  if (constantTimeEqual(digest, hashes.admin)) {
+  const storedHashes = getRoleHashes(tenantId);
+  const adminHash = overrideHashes?.admin || storedHashes.admin;
+  const cashierHash = overrideHashes?.cashier || storedHashes.cashier;
+
+  if (adminHash && constantTimeEqual(digest, adminHash.toLowerCase())) {
     return { role: 'admin' };
   }
 
-  const cashiers = cashiersList ?? loadCashiers();
+  const cashiers = cashiersList ?? loadCashiers(tenantId);
   if (cashiers.length > 0) {
     const matched = cashiers.find(
       (c) => c.active && constantTimeEqual(digest, c.pinHash.toLowerCase())
@@ -221,31 +236,42 @@ export function verifyPasscodeWithIdentity(
   }
 
   // Fallback to default/legacy cashier PIN only when no named cashier accounts exist
-  if (constantTimeEqual(digest, hashes.cashier)) {
+  if (cashierHash && constantTimeEqual(digest, cashierHash.toLowerCase())) {
     return { role: 'cashier' };
   }
   return null;
 }
 
-export function verifyRolePasscode(pin: string): AccessRole | null {
-  return verifyPasscodeWithIdentity(pin)?.role ?? null;
+export function verifyRolePasscode(pin: string, tenantId?: string | null): AccessRole | null {
+  return verifyPasscodeWithIdentity(pin, undefined, tenantId)?.role ?? null;
 }
 
-export function applySyncedRoleHashes(hashes: { adminPinHash?: string; cashierPinHash?: string }): void {
-  const stored = loadStoredHashes();
+export function applySyncedRoleHashes(
+  hashes: { adminPinHash?: string; cashierPinHash?: string },
+  tenantId?: string | null
+): void {
+  const stored = loadStoredHashes(tenantId);
   let changed = false;
-  if (hashes.adminPinHash && /^[a-f0-9]{64}$/i.test(hashes.adminPinHash) && stored.admin !== hashes.adminPinHash) {
+  if (
+    hashes.adminPinHash &&
+    /^[a-f0-9]{64}$/i.test(hashes.adminPinHash) &&
+    stored.admin !== hashes.adminPinHash.toLowerCase()
+  ) {
     stored.admin = hashes.adminPinHash.toLowerCase();
     changed = true;
   }
-  if (hashes.cashierPinHash && /^[a-f0-9]{64}$/i.test(hashes.cashierPinHash) && stored.cashier !== hashes.cashierPinHash) {
+  if (
+    hashes.cashierPinHash &&
+    /^[a-f0-9]{64}$/i.test(hashes.cashierPinHash) &&
+    stored.cashier !== hashes.cashierPinHash.toLowerCase()
+  ) {
     stored.cashier = hashes.cashierPinHash.toLowerCase();
     changed = true;
   }
   if (changed) {
     try {
       if (typeof window !== 'undefined') {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+        window.localStorage.setItem(getHashesKey(tenantId), JSON.stringify(stored));
       }
     } catch {
       // ignore storage errors

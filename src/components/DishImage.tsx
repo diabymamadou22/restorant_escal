@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
+import { getDoc } from 'firebase/firestore';
 import { UtensilsCrossed } from 'lucide-react';
 import type { MenuCategory } from '../types';
-import { db } from '../lib/firebase';
 import { resolveLegacyDishImageUrl } from '../lib/constants';
+import { tenantDoc } from '../lib/tenant';
+import { useTenantId } from '../lib/TenantContext';
 import {
   extractDishImageId,
   getCachedDishImage,
@@ -28,11 +29,12 @@ const FALLBACK_GRADIENTS: Record<string, string> = {
 };
 
 export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plats', className = '' }) => {
+  const tenantId = useTenantId();
   const [failed, setFailed] = useState(false);
   const [resolvedSrc, setResolvedSrc] = useState<string | undefined>(() => {
     if (!src) return undefined;
     if (isDishImageRef(src)) {
-      return getCachedDishImage(extractDishImageId(src));
+      return getCachedDishImage(extractDishImageId(src), tenantId);
     }
     return resolveLegacyDishImageUrl(src);
   });
@@ -56,19 +58,19 @@ export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plat
       return;
     }
 
-    const cached = getCachedDishImage(imageId);
+    const cached = getCachedDishImage(imageId, tenantId);
     if (cached) {
       setResolvedSrc(cached);
       return;
     }
 
     let active = true;
-    getDoc(doc(db, 'menuImages', imageId))
+    getDoc(tenantDoc(tenantId, 'menuImages', imageId))
       .then((snap) => {
         if (!active) return;
         const dataUrl = snap.exists() ? (snap.data()?.dataUrl as string | undefined) : undefined;
         if (dataUrl) {
-          setCachedDishImage(imageId, dataUrl);
+          setCachedDishImage(imageId, dataUrl, tenantId);
           setResolvedSrc(dataUrl);
         } else {
           setFailed(true);
@@ -81,7 +83,7 @@ export const DishImage: React.FC<DishImageProps> = ({ src, alt, category = 'Plat
     return () => {
       active = false;
     };
-  }, [src]);
+  }, [src, tenantId]);
 
   if (!src || failed || !resolvedSrc) {
     const gradient = FALLBACK_GRADIENTS[category] || FALLBACK_GRADIENTS.Plats;

@@ -17,6 +17,8 @@ import {
 import type { DiningTable, TableZone } from '../types';
 import { DEFAULT_PUBLIC_APP_URL } from '../lib/constants';
 import { escapeHtml, printCustomDocument } from '../lib/print';
+import { buildRestaurantUrl } from '../lib/tenant';
+import { useTenantId } from '../lib/TenantContext';
 
 const ZONES: TableZone[] = ['Salle', 'Terrasse', 'Comptoir'];
 
@@ -105,6 +107,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
   onSaveTable,
   onDeleteTable,
 }) => {
+  const tenantId = useTenantId();
   const [tiles, setTiles] = useState<QrTile[]>([]);
   const [generalQr, setGeneralQr] = useState<{ url: string; dataUrl: string } | null>(null);
   const [zoneFilter, setZoneFilter] = useState<'Toutes' | TableZone>('Toutes');
@@ -134,7 +137,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
     let active = true;
 
     const generateAll = async () => {
-      const generalUrl = `${resolvedBase}/?menu=1`;
+      const generalUrl = buildRestaurantUrl(resolvedBase, tenantId, 'menu');
       try {
         const generalDataUrl = await QRCode.toDataURL(generalUrl, QR_OPTIONS);
         if (active) setGeneralQr({ url: generalUrl, dataUrl: generalDataUrl });
@@ -145,7 +148,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
       const sorted = [...tables].sort((a, b) => a.number - b.number);
       const results: QrTile[] = [];
       for (const t of sorted) {
-        const url = `${resolvedBase}/?menu=1&table=${encodeURIComponent(t.id)}&name=${encodeURIComponent(t.name)}`;
+        const url = buildRestaurantUrl(resolvedBase, tenantId, 'menu', { id: t.id, name: t.name });
         try {
           const dataUrl = await QRCode.toDataURL(url, QR_OPTIONS);
           results.push({
@@ -167,7 +170,7 @@ export const QrCodeHub: React.FC<QrCodeHubProps> = ({
     return () => {
       active = false;
     };
-  }, [tables, resolvedBase]);
+  }, [tables, resolvedBase, tenantId]);
 
   const visibleTiles = useMemo(
     () => (zoneFilter === 'Toutes' ? tiles : tiles.filter((tile) => tile.table.zone === zoneFilter)),

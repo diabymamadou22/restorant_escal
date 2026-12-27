@@ -25,24 +25,26 @@ import type {
   RestaurantSettings,
 } from '../types';
 import { formatMoney } from '../lib/constants';
-import { db } from '../lib/firebase';
+import { tenantDoc, tenantStorageKey } from '../lib/tenant';
+import { useTenantId } from '../lib/TenantContext';
 import type { CategoryItem } from '../lib/categories';
 import { DishImage } from './DishImage';
 
 const ACTIVE_ORDER_STORAGE_KEY = 'tf_guest_active_order_id_v1';
 
-function readTrackedOrderId(): string | null {
+function readTrackedOrderId(tenantId: string | null): string | null {
   try {
-    return window.localStorage.getItem(ACTIVE_ORDER_STORAGE_KEY);
+    return window.localStorage.getItem(tenantStorageKey(ACTIVE_ORDER_STORAGE_KEY, tenantId));
   } catch {
     return null;
   }
 }
 
-function saveTrackedOrderId(id: string | null) {
+function saveTrackedOrderId(id: string | null, tenantId: string | null) {
   try {
-    if (id) window.localStorage.setItem(ACTIVE_ORDER_STORAGE_KEY, id);
-    else window.localStorage.removeItem(ACTIVE_ORDER_STORAGE_KEY);
+    const key = tenantStorageKey(ACTIVE_ORDER_STORAGE_KEY, tenantId);
+    if (id) window.localStorage.setItem(key, id);
+    else window.localStorage.removeItem(key);
   } catch {
     // private browsing / blocked storage
   }
@@ -95,11 +97,16 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   const [orderError, setOrderError] = useState<string | null>(null);
   const [callingWaiter, setCallingWaiter] = useState(false);
   const [waiterCooldown, setWaiterCooldown] = useState(0);
+  const tenantId = useTenantId();
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(() =>
-    typeof window !== 'undefined' ? readTrackedOrderId() : null
+    typeof window !== 'undefined' ? readTrackedOrderId(tenantId) : null
   );
   const [trackedOrder, setTrackedOrder] = useState<Order | null>(null);
   const currency = settings.currency || 'XOF';
+
+  useEffect(() => {
+    setTrackedOrderId(typeof window !== 'undefined' ? readTrackedOrderId(tenantId) : null);
+  }, [tenantId]);
 
   useEffect(() => {
     if (presetTableId) setSelectedTableId(presetTableId);
@@ -111,7 +118,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
       return;
     }
     const unsub = onSnapshot(
-      doc(db, 'orders', trackedOrderId),
+      tenantDoc(tenantId, 'orders', trackedOrderId),
       (snap) => {
         if (!snap.exists()) {
           setTrackedOrder(null);
@@ -124,7 +131,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
       }
     );
     return () => unsub();
-  }, [trackedOrderId]);
+  }, [trackedOrderId, tenantId]);
 
   useEffect(() => {
     if (!sentNotice) return;
@@ -262,7 +269,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
         setCart([]);
         setShowCart(false);
         setNotes('');
-        saveTrackedOrderId(res.orderId);
+        saveTrackedOrderId(res.orderId, tenantId);
         setTrackedOrderId(res.orderId);
         setSentNotice(`Commande ${res.orderNumber} envoyée (${formatMoney(orderTotal, currency)})`);
       } else {
@@ -337,7 +344,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              saveTrackedOrderId(null);
+              saveTrackedOrderId(null, tenantId);
               setTrackedOrderId(null);
               setTrackedOrder(null);
             }}

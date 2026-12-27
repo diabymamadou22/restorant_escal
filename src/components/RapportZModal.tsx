@@ -114,9 +114,6 @@ export const RapportZModal: React.FC<RapportZModalProps> = ({
     if (summary.cancelledCount > 0) {
       lines.push(`Annulées : ${summary.cancelledCount} (${formatMoney(summary.cancelledTotal, currency)})`);
     }
-    if (settings.taxRate > 0 && summary.totalTax > 0) {
-      lines.push(`TVA : ${formatMoney(summary.totalTax, currency)}`);
-    }
     return lines.join('\n');
   }, [settings, selectedDay, summary, currency]);
 
@@ -264,12 +261,6 @@ export const RapportZModal: React.FC<RapportZModalProps> = ({
                 </span>
                 <span className="font-mono tabular-nums">{formatMoney(summary.cancelledTotal, currency)}</span>
               </div>
-              {settings.taxRate > 0 && (
-                <div className="flex justify-between text-[#64748B]">
-                  <span>TVA ({settings.taxRate}%)</span>
-                  <span className="font-mono tabular-nums">{formatMoney(summary.totalTax, currency)}</span>
-                </div>
-              )}
               {summary.totalDiscount > 0 && (
                 <div className="flex justify-between text-[#64748B]">
                   <span>Remises</span>

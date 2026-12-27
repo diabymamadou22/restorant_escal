@@ -105,13 +105,18 @@ export async function compressDishImageFile(file: File): Promise<{
 const memoryImageCache = new Map<string, string>();
 const STORAGE_PREFIX = 'tf_dish_img_';
 
-export function getCachedDishImage(imageId: string): string | undefined {
-  const inMem = memoryImageCache.get(imageId);
+function makeImageCacheKey(imageId: string, tenantId?: string | null): string {
+  return tenantId ? `${tenantId}:${imageId}` : imageId;
+}
+
+export function getCachedDishImage(imageId: string, tenantId?: string | null): string | undefined {
+  const key = makeImageCacheKey(imageId, tenantId);
+  const inMem = memoryImageCache.get(key);
   if (inMem) return inMem;
   try {
-    const stored = typeof window !== 'undefined' ? window.localStorage.getItem(`${STORAGE_PREFIX}${imageId}`) : null;
+    const stored = typeof window !== 'undefined' ? window.localStorage.getItem(`${STORAGE_PREFIX}${key}`) : null;
     if (stored) {
-      memoryImageCache.set(imageId, stored);
+      memoryImageCache.set(key, stored);
       return stored;
     }
   } catch {
@@ -120,11 +125,12 @@ export function getCachedDishImage(imageId: string): string | undefined {
   return undefined;
 }
 
-export function setCachedDishImage(imageId: string, dataUrl: string): void {
-  memoryImageCache.set(imageId, dataUrl);
+export function setCachedDishImage(imageId: string, dataUrl: string, tenantId?: string | null): void {
+  const key = makeImageCacheKey(imageId, tenantId);
+  memoryImageCache.set(key, dataUrl);
   try {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(`${STORAGE_PREFIX}${imageId}`, dataUrl);
+      window.localStorage.setItem(`${STORAGE_PREFIX}${key}`, dataUrl);
     }
   } catch {
     // ignore quota errors

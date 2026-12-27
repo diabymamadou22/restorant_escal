@@ -4,15 +4,16 @@ import {
   Bell,
   BellOff,
   BellRing,
+  Loader2,
   Lock,
   LogOut,
   ShoppingBag,
+  Store,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import {
-  collection,
   deleteDoc,
   doc,
   getDocs,
@@ -40,6 +41,7 @@ import type {
   OrderSource,
   OrderStatus,
   PaidMethod,
+  RestaurantRecord,
   RestaurantSettings,
 } from './types';
 import {
@@ -87,6 +89,14 @@ import {
   parseSyncedCashiers,
   saveCashiers,
 } from './lib/passcodes';
+import {
+  getTenantFromUrl,
+  isSuperAdminFromUrl,
+  tenantCol,
+  tenantDoc,
+} from './lib/tenant';
+import { TenantProvider } from './lib/TenantContext';
+import { SuperAdminView } from './components/SuperAdminView';
 
 function makeOrderNumber(): string {
   return `#${Math.floor(1000 + Math.random() * 8999)}`;
@@ -151,6 +161,15 @@ function getInitialUrlParams() {
 function RestaurantApp() {
   const urlInit = useMemo(() => getInitialUrlParams(), []);
 
+  const [tenantId, setTenantId] = useState<string | null>(() => getTenantFromUrl());
+  const [superAdminMode, setSuperAdminMode] = useState<boolean>(() => isSuperAdminFromUrl());
+  const [tenantStatus, setTenantStatus] = useState<
+    'loading' | 'active' | 'suspended' | 'not_found' | 'error'
+  >(() => (getTenantFromUrl() ? 'loading' : 'active'));
+  const [tenantDisplayName, setTenantDisplayName] = useState<string | null>(null);
+  const [appConfigLoaded, setAppConfigLoaded] = useState<boolean>(() => !getTenantFromUrl());
+  const [syncedRoleHashes, setSyncedRoleHashes] = useState<{ admin?: string; cashier?: string }>({});
+  const syncedRoleHashesRef = useRef<{ admin?: string; cashier?: string }>({});
   const [staffRole, setStaffRole] = useState<AccessRole | null>(null);
   const [activeCashierName, setActiveCashierName] = useState<string | null>(null);
   const [showPasscodeModal, setShowPasscodeModal] = useState(urlInit.isStaffLink);
@@ -162,8 +181,8 @@ function RestaurantApp() {
   const [isQrEntry, setIsQrEntry] = useState<boolean>(urlInit.isMenuLink);
   const [guestTableId, setGuestTableId] = useState<string | null>(urlInit.tableId);
   const [guestTableName, setGuestTableName] = useState<string | null>(urlInit.tableName);
-  const [categories, setCategories] = useState<CategoryItem[]>(() => loadCategories());
-  const [cashiers, setCashiers] = useState<CashierAccount[]>(() => loadCashiers());
+  const [categories, setCategories] = useState<CategoryItem[]>(() => loadCategories(getTenantFromUrl()));
+  const [cashiers, setCashiers] = useState<CashierAccount[]>(() => loadCashiers(getTenantFromUrl()));
 
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [tables, setTables] = useState<DiningTable[]>([]);
@@ -206,15 +225,73 @@ function RestaurantApp() {
   const ordersHydratedRef = useRef(false);
   const knownBillTableIdsRef = useRef<Set<string>>(new Set());
   const tablesHydratedRef = useRef(false);
+  const prevTenantRef = useRef<string | null>(tenantId);
+
+  useEffect(() => {
+    if (prevTenantRef.current === tenantId) return;
+    prevTenantRef.current = tenantId;
+    setStaffRole(null);
+    setActiveCashierName(null);
+    setMenuItems([]);
+    setTables([]);
+    setOrders([]);
+    setInvoices([]);
+    setExpenses([]);
+    setSettings(DEFAULT_SETTINGS);
+    setDataLoaded(false);
+    setMenuError(null);
+    setSyncError(null);
+    setReceiptView(null);
+    setNewOrderAlert(null);
+    setWaiterCallAlert(null);
+    ordersHydratedRef.current = false;
+    tablesHydratedRef.current = false;
+    knownOrderIdsRef.current.clear();
+    knownBillTableIdsRef.current.clear();
+    const nextCats = loadCategories(tenantId);
+    setCategories(nextCats);
+    categoriesRef.current = nextCats;
+    const nextCashiers = loadCashiers(tenantId);
+    setCashiers(nextCashiers);
+    cashiersRef.current = nextCashiers;
+    setAppConfigLoaded(!tenantId);
+    syncedRoleHashesRef.current = {};
+    setSyncedRoleHashes({});
+  }, [tenantId]);
+
+  useEffect(() => {
+    if (!tenantId) {
+      setTenantStatus('active');
+      setTenantDisplayName(null);
+      return;
+    }
+    setTenantStatus('loading');
+    const unsub = onSnapshot(
+      doc(db, 'restaurants', tenantId),
+      (snap) => {
+        if (!snap.exists()) {
+          setTenantStatus('not_found');
+          setTenantDisplayName(null);
+          return;
+        }
+        const data = snap.data() as Partial<RestaurantRecord>;
+        setTenantDisplayName(typeof data.name === 'string' && data.name.trim() ? data.name.trim() : tenantId);
+        setTenantStatus(data.active === false ? 'suspended' : 'active');
+      },
+      (err) => {
+        console.warn('Tenant status listener error:', err.message);
+        setTenantStatus((prev) => (prev === 'active' ? 'active' : 'error'));
+      }
+    );
+    return () => unsub();
+  }, [tenantId, menuRetryTick]);
 
   useEffect(() => {
     void testConnection();
     const wakeSync = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && (menuErrorRef.current || syncErrorRef.current)) {
         void reconnectFirestore();
-        if (menuErrorRef.current || syncErrorRef.current) {
-          setMenuRetryTick((t) => t + 1);
-        }
+        setMenuRetryTick((t) => t + 1);
       }
     };
     const handleOnline = () => {
@@ -225,9 +302,15 @@ function RestaurantApp() {
     };
     const syncFromUrl = () => {
       const next = getInitialUrlParams();
+      const nextTenant = getTenantFromUrl();
+      const nextSuperAdmin = isSuperAdminFromUrl();
+      setTenantId((prev) => (prev === nextTenant ? prev : nextTenant));
+      setSuperAdminMode(nextSuperAdmin);
       setIsQrEntry(next.isMenuLink);
-      if (next.isStaffLink && !staffUnlockedRef.current) {
-        setShowPasscodeModal(true);
+      if (next.isStaffLink) {
+        if (!staffUnlockedRef.current || nextTenant !== prevTenantRef.current) {
+          setShowPasscodeModal(true);
+        }
       } else if (next.isMenuLink) {
         setGuestTableId(next.tableId);
         setGuestTableName(next.tableName);
@@ -235,13 +318,13 @@ function RestaurantApp() {
       }
     };
     window.addEventListener('online', handleOnline);
-    window.addEventListener('focus', handleOnline);
+    window.addEventListener('focus', wakeSync);
     window.addEventListener('popstate', syncFromUrl);
     window.addEventListener('hashchange', syncFromUrl);
     document.addEventListener('visibilitychange', wakeSync);
     return () => {
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('focus', handleOnline);
+      window.removeEventListener('focus', wakeSync);
       window.removeEventListener('popstate', syncFromUrl);
       window.removeEventListener('hashchange', syncFromUrl);
       document.removeEventListener('visibilitychange', wakeSync);
@@ -275,10 +358,12 @@ function RestaurantApp() {
   );
 
   useEffect(() => {
+    if (superAdminMode) return;
+    if (tenantId && tenantStatus !== 'active') return;
     const unsubs: Array<() => void> = [];
     const menuQuery = staffUnlocked
-      ? query(collection(db, 'menuItems'), where('available', 'in', [true, false]), limit(150))
-      : query(collection(db, 'menuItems'), where('available', '==', true), limit(150));
+      ? query(tenantCol(tenantId, 'menuItems'), where('available', 'in', [true, false]), limit(150))
+      : query(tenantCol(tenantId, 'menuItems'), where('available', '==', true), limit(150));
 
     setMenuError(null);
     unsubs.push(
@@ -308,7 +393,7 @@ function RestaurantApp() {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'diningTables'), where('status', 'in', ['free', 'occupied', 'bill']), limit(60)),
+        query(tenantCol(tenantId, 'diningTables'), where('status', 'in', ['free', 'occupied', 'bill']), limit(60)),
         (snap) => {
           const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DiningTable, 'id'>) }));
           const currentBillIds = new Set(list.filter((t) => t.status === 'bill').map((t) => t.id));
@@ -332,7 +417,7 @@ function RestaurantApp() {
 
     unsubs.push(
       onSnapshot(
-        doc(db, 'settings', 'main'),
+        tenantDoc(tenantId, 'settings', 'main'),
         (snap) => {
           if (snap.exists()) {
             const raw = snap.data() as RestaurantSettings;
@@ -351,8 +436,9 @@ function RestaurantApp() {
 
     unsubs.push(
       onSnapshot(
-        doc(db, 'settings', 'app_config'),
+        tenantDoc(tenantId, 'settings', 'app_config'),
         (snap) => {
+          setAppConfigLoaded(true);
           if (!snap.exists()) return;
           const raw = snap.data() as {
             categoriesJson?: string;
@@ -365,7 +451,7 @@ function RestaurantApp() {
               const parsed = JSON.parse(raw.categoriesJson) as CategoryItem[];
               if (Array.isArray(parsed) && parsed.length > 0) {
                 setCategories(parsed);
-                saveCategories(parsed);
+                saveCategories(parsed, tenantId);
               }
             } catch {
               // ignore malformed json
@@ -375,25 +461,41 @@ function RestaurantApp() {
             const parsedCashiers = parseSyncedCashiers(raw.cashiersJson);
             if (parsedCashiers !== null) {
               setCashiers(parsedCashiers);
-              saveCashiers(parsedCashiers);
+              saveCashiers(parsedCashiers, tenantId);
             }
           }
           if (raw.adminPinHash || raw.cashierPinHash) {
-            applySyncedRoleHashes({
-              adminPinHash: raw.adminPinHash,
-              cashierPinHash: raw.cashierPinHash,
-            });
+            const nextHashes: { admin?: string; cashier?: string } = {
+              ...syncedRoleHashesRef.current,
+            };
+            if (raw.adminPinHash && /^[a-f0-9]{64}$/i.test(raw.adminPinHash)) {
+              nextHashes.admin = raw.adminPinHash.toLowerCase();
+            }
+            if (raw.cashierPinHash && /^[a-f0-9]{64}$/i.test(raw.cashierPinHash)) {
+              nextHashes.cashier = raw.cashierPinHash.toLowerCase();
+            }
+            syncedRoleHashesRef.current = nextHashes;
+            setSyncedRoleHashes(nextHashes);
+            applySyncedRoleHashes(
+              {
+                adminPinHash: raw.adminPinHash,
+                cashierPinHash: raw.cashierPinHash,
+              },
+              tenantId
+            );
           }
         },
-        () => {}
+        () => {
+          setAppConfigLoaded(true);
+        }
       )
     );
 
     return () => unsubs.forEach((u) => u());
-  }, [staffUnlocked, menuRetryTick]);
+  }, [staffUnlocked, menuRetryTick, tenantId, tenantStatus, superAdminMode]);
 
   useEffect(() => {
-    if (!staffUnlocked) {
+    if (!staffUnlocked || superAdminMode || (tenantId && tenantStatus !== 'active')) {
       setOrders([]);
       setInvoices([]);
       setExpenses([]);
@@ -426,7 +528,7 @@ function RestaurantApp() {
     unsubscribers.push(
       onSnapshot(
         query(
-          collection(db, 'orders'),
+          tenantCol(tenantId, 'orders'),
           where('status', 'in', ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled']),
           limit(160)
         ),
@@ -472,7 +574,7 @@ function RestaurantApp() {
 
     unsubscribers.push(
       onSnapshot(
-        query(collection(db, 'invoices'), where('total', '>=', 0), limit(160)),
+        query(tenantCol(tenantId, 'invoices'), where('total', '>=', 0), limit(160)),
         (snap) => {
           const list = snap.docs.map((d) => {
             const raw = d.data() as Omit<Invoice, 'id'>;
@@ -489,7 +591,7 @@ function RestaurantApp() {
     if (isAdmin) {
       unsubscribers.push(
         onSnapshot(
-          query(collection(db, 'expenses'), where('amount', '>=', 0), limit(300)),
+          query(tenantCol(tenantId, 'expenses'), where('amount', '>=', 0), limit(300)),
           (snap) => {
             const list = snap.docs.map((d) => {
               const raw = d.data() as Omit<Expense, 'id'>;
@@ -507,7 +609,7 @@ function RestaurantApp() {
     }
 
     return () => unsubscribers.forEach((u) => u());
-  }, [staffUnlocked, isAdmin, menuRetryTick]);
+  }, [staffUnlocked, isAdmin, menuRetryTick, tenantId, tenantStatus, superAdminMode]);
 
   const persistAppConfig = async (patch: {
     categories?: CategoryItem[];
@@ -516,13 +618,19 @@ function RestaurantApp() {
     cashierPinHash?: string;
   }): Promise<boolean> => {
     try {
-      const hashes = getRoleHashes();
+      const hashes = getRoleHashes(tenantId);
+      const resolvedAdminHash = patch.adminPinHash || syncedRoleHashesRef.current.admin || hashes.admin;
+      const resolvedCashierHash = patch.cashierPinHash || syncedRoleHashesRef.current.cashier || hashes.cashier;
+      if (!/^[a-f0-9]{64}$/i.test(resolvedAdminHash) || !/^[a-f0-9]{64}$/i.test(resolvedCashierHash)) {
+        setSyncError('Configuration de sécurité en cours de chargement. Réessayez dans un instant.');
+        return false;
+      }
       await commitOfflineSafe(
-        setDoc(doc(db, 'settings', 'app_config'), {
+        setDoc(tenantDoc(tenantId, 'settings', 'app_config'), {
           categoriesJson: JSON.stringify(patch.categories || categoriesRef.current),
           cashiersJson: JSON.stringify(patch.cashiers ?? cashiersRef.current),
-          adminPinHash: patch.adminPinHash || hashes.admin,
-          cashierPinHash: patch.cashierPinHash || hashes.cashier,
+          adminPinHash: resolvedAdminHash.toLowerCase(),
+          cashierPinHash: resolvedCashierHash.toLowerCase(),
           updatedAt: serverTimestamp(),
         })
       );
@@ -536,6 +644,10 @@ function RestaurantApp() {
 
   const handleSyncPins = async (role: AccessRole, newPin: string): Promise<boolean> => {
     const digest = hashPasscode(newPin);
+    const prev = syncedRoleHashesRef.current;
+    const next = role === 'admin' ? { ...prev, admin: digest } : { ...prev, cashier: digest };
+    syncedRoleHashesRef.current = next;
+    setSyncedRoleHashes(next);
     return persistAppConfig(
       role === 'admin' ? { adminPinHash: digest } : { cashierPinHash: digest }
     );
@@ -551,7 +663,8 @@ function RestaurantApp() {
     if (!/^\d{5}$/.test(cleanPin)) return { ok: false, error: '5 chiffres requis pour le PIN.' };
 
     const digest = hashPasscode(cleanPin);
-    if (digest === getRoleHashes().admin) {
+    const currentAdminHash = syncedRoleHashesRef.current.admin || getRoleHashes(tenantId).admin;
+    if (currentAdminHash && digest === currentAdminHash.toLowerCase()) {
       return { ok: false, error: 'Ce PIN est déjà utilisé par l’Admin.' };
     }
     const current = cashiersRef.current;
@@ -570,7 +683,7 @@ function RestaurantApp() {
     ];
     cashiersRef.current = next;
     setCashiers(next);
-    saveCashiers(next);
+    saveCashiers(next, tenantId);
     const synced = await persistAppConfig({ cashiers: next });
     return { ok: true, synced };
   };
@@ -591,7 +704,8 @@ function RestaurantApp() {
       const cleanPin = patch.pin.trim();
       if (!/^\d{5}$/.test(cleanPin)) return { ok: false, error: '5 chiffres requis pour le PIN.' };
       const digest = hashPasscode(cleanPin);
-      if (digest === getRoleHashes().admin) {
+      const currentAdminHash = syncedRoleHashesRef.current.admin || getRoleHashes(tenantId).admin;
+      if (currentAdminHash && digest === currentAdminHash.toLowerCase()) {
         return { ok: false, error: 'Ce PIN est déjà utilisé par l’Admin.' };
       }
       if (current.some((c) => c.id !== id && c.pinHash.toLowerCase() === digest)) {
@@ -612,7 +726,7 @@ function RestaurantApp() {
     );
     cashiersRef.current = next;
     setCashiers(next);
-    saveCashiers(next);
+    saveCashiers(next, tenantId);
     const synced = await persistAppConfig({ cashiers: next });
     return { ok: true, synced };
   };
@@ -623,7 +737,7 @@ function RestaurantApp() {
     const next = cashiersRef.current.filter((c) => c.id !== id);
     cashiersRef.current = next;
     setCashiers(next);
-    saveCashiers(next);
+    saveCashiers(next, tenantId);
     const synced = await persistAppConfig({ cashiers: next });
     return { ok: true, synced };
   };
@@ -634,7 +748,7 @@ function RestaurantApp() {
     const next = [...current, cat];
     categoriesRef.current = next;
     setCategories(next);
-    saveCategories(next);
+    saveCategories(next, tenantId);
     void persistAppConfig({ categories: next });
   };
 
@@ -646,7 +760,7 @@ function RestaurantApp() {
     );
     categoriesRef.current = next;
     setCategories(next);
-    saveCategories(next);
+    saveCategories(next, tenantId);
     void persistAppConfig({ categories: next });
 
     const affectedItems = menuItems.filter(
@@ -655,7 +769,7 @@ function RestaurantApp() {
     if (affectedItems.length > 0) {
       const batch = writeBatch(db);
       affectedItems.forEach((item) => {
-        batch.update(doc(db, 'menuItems', item.id), {
+        batch.update(tenantDoc(tenantId, 'menuItems', item.id), {
           category: clean,
           updatedAt: serverTimestamp(),
         });
@@ -672,7 +786,7 @@ function RestaurantApp() {
     const next = current.filter((c) => c.id !== cat.id);
     categoriesRef.current = next;
     setCategories(next);
-    saveCategories(next);
+    saveCategories(next, tenantId);
     void persistAppConfig({ categories: next });
   };
 
@@ -698,9 +812,7 @@ function RestaurantApp() {
     }
 
     const subtotal = safeItems.reduce((s, i) => s + i.price * i.quantity, 0);
-    const safeTaxRate = Number.isFinite(settings.taxRate) ? settings.taxRate : 0;
-    const taxRate = safeTaxRate / 100;
-    const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
+    const taxAmount = 0;
     const total = Number(Math.max(0, subtotal).toFixed(2));
     const rawTableId = payload.table?.id || payload.fallbackTableId || '';
     const resolvedTableId = rawTableId ? sanitizeId(rawTableId) : undefined;
@@ -728,7 +840,7 @@ function RestaurantApp() {
 
     try {
       // Create the order document first so table/stock rules never block a guest order from reaching the cashier
-      await commitOfflineSafe(setDoc(doc(db, 'orders', orderId), newOrderDoc));
+      await commitOfflineSafe(setDoc(tenantDoc(tenantId, 'orders', orderId), newOrderDoc));
     } catch (error) {
       console.error('Guest order submit failed:', error);
       throw new Error("Impossible d'envoyer la commande. Réessayez.");
@@ -739,7 +851,7 @@ function RestaurantApp() {
       const sideBatch = writeBatch(db);
       let hasSideWrite = false;
       if (payload.table) {
-        sideBatch.update(doc(db, 'diningTables', payload.table.id), {
+        sideBatch.update(tenantDoc(tenantId, 'diningTables', payload.table.id), {
           status: 'occupied',
           currentOrderId: orderId,
           updatedAt: serverTimestamp(),
@@ -754,7 +866,7 @@ function RestaurantApp() {
         const menuDoc = menuItems.find((m) => m.id === menuItemId);
         if (menuDoc) {
           const nextStock = Math.max(0, menuDoc.stock - qty);
-          sideBatch.update(doc(db, 'menuItems', menuDoc.id), {
+          sideBatch.update(tenantDoc(tenantId, 'menuItems', menuDoc.id), {
             stock: nextStock,
             available: nextStock > 0 ? menuDoc.available : false,
             updatedAt: serverTimestamp(),
@@ -783,7 +895,7 @@ function RestaurantApp() {
     );
     try {
       await commitOfflineSafe(
-        updateDoc(doc(db, 'orders', order.id), {
+        updateDoc(tenantDoc(tenantId, 'orders', order.id), {
           status: 'preparing',
           updatedAt: serverTimestamp(),
         })
@@ -805,7 +917,7 @@ function RestaurantApp() {
     const invoiceNumber = makeInvoiceNumber();
 
     const safeSubtotal = Number.isFinite(Number(order.subtotal)) ? Math.max(0, Number(order.subtotal)) : 0;
-    const safeTaxAmount = Number.isFinite(Number(order.taxAmount)) ? Math.max(0, Number(order.taxAmount)) : 0;
+    const safeTaxAmount = 0;
     const safeDiscount = Number.isFinite(Number(order.discount)) ? Math.max(0, Number(order.discount)) : 0;
     const safeTotal = Number.isFinite(Number(order.total)) ? Math.max(0, Number(order.total)) : 0;
 
@@ -849,16 +961,16 @@ function RestaurantApp() {
 
     try {
       const batch = writeBatch(db);
-      batch.update(doc(db, 'orders', order.id), {
+      batch.update(tenantDoc(tenantId, 'orders', order.id), {
         status: 'paid',
         paymentMethod: method,
         discount: safeDiscount,
         total: safeTotal,
         updatedAt: serverTimestamp(),
       });
-      batch.set(doc(db, 'invoices', invoiceId), invoicePayload);
+      batch.set(tenantDoc(tenantId, 'invoices', invoiceId), invoicePayload);
       if (table) {
-        batch.update(doc(db, 'diningTables', table.id), {
+        batch.update(tenantDoc(tenantId, 'diningTables', table.id), {
           status: 'free',
           currentOrderId: '',
           updatedAt: serverTimestamp(),
@@ -886,14 +998,14 @@ function RestaurantApp() {
     );
     try {
       const batch = writeBatch(db);
-      batch.update(doc(db, 'orders', order.id), {
+      batch.update(tenantDoc(tenantId, 'orders', order.id), {
         status: 'cancelled',
         updatedAt: serverTimestamp(),
       });
       if (order.tableId) {
         const matchedTable = tables.find((t) => t.id === order.tableId);
         if (matchedTable && matchedTable.currentOrderId === order.id) {
-          batch.update(doc(db, 'diningTables', matchedTable.id), {
+          batch.update(tenantDoc(tenantId, 'diningTables', matchedTable.id), {
             status: 'free',
             currentOrderId: '',
             updatedAt: serverTimestamp(),
@@ -907,7 +1019,7 @@ function RestaurantApp() {
       restoreByItem.forEach((qty, menuItemId) => {
         const menuDoc = menuItems.find((m) => m.id === menuItemId);
         if (menuDoc && qty > 0) {
-          batch.update(doc(db, 'menuItems', menuDoc.id), {
+          batch.update(tenantDoc(tenantId, 'menuItems', menuDoc.id), {
             stock: menuDoc.stock + qty,
             available: true,
             updatedAt: serverTimestamp(),
@@ -938,7 +1050,7 @@ function RestaurantApp() {
     }
 
     try {
-      await commitOfflineSafe(deleteDoc(doc(db, 'invoices', invoice.id)));
+      await commitOfflineSafe(deleteDoc(tenantDoc(tenantId, 'invoices', invoice.id)));
     } catch (error) {
       setInvoices(prevInvoices);
       setOrders(prevOrders);
@@ -948,7 +1060,7 @@ function RestaurantApp() {
     // Best-effort cleanup of the linked finalized order doc so it doesn't linger in Rapport Z
     if (linkedOrder) {
       try {
-        await commitOfflineSafe(deleteDoc(doc(db, 'orders', linkedOrder.id)));
+        await commitOfflineSafe(deleteDoc(tenantDoc(tenantId, 'orders', linkedOrder.id)));
       } catch (err) {
         console.warn('Linked order cleanup skipped:', err);
       }
@@ -962,10 +1074,10 @@ function RestaurantApp() {
 
     try {
       const [invSnap, ordSnap] = await Promise.all([
-        getDocs(query(collection(db, 'invoices'), where('total', '>=', 0), limit(400))),
+        getDocs(query(tenantCol(tenantId, 'invoices'), where('total', '>=', 0), limit(400))),
         getDocs(
           query(
-            collection(db, 'orders'),
+            tenantCol(tenantId, 'orders'),
             where('status', 'in', ['paid', 'cancelled']),
             limit(400)
           )
@@ -1020,7 +1132,7 @@ function RestaurantApp() {
       );
       try {
         await commitOfflineSafe(
-          updateDoc(doc(db, 'expenses', expenseId), {
+          updateDoc(tenantDoc(tenantId, 'expenses', expenseId), {
             label: cleanLabel,
             category: payload.category,
             amount: payload.amount,
@@ -1055,7 +1167,7 @@ function RestaurantApp() {
     setExpenses((prev) => [localExpense, ...prev]);
 
     try {
-      await commitOfflineSafe(setDoc(doc(db, 'expenses', expenseId), newExpenseDoc));
+      await commitOfflineSafe(setDoc(tenantDoc(tenantId, 'expenses', expenseId), newExpenseDoc));
     } catch (error) {
       setExpenses(prevExpenses);
       handleFirestoreError(error, OperationType.CREATE, `expenses/${expenseId}`);
@@ -1067,7 +1179,7 @@ function RestaurantApp() {
     const prevExpenses = expenses;
     setExpenses((prev) => prev.filter((e) => e.id !== expense.id));
     try {
-      await commitOfflineSafe(deleteDoc(doc(db, 'expenses', expense.id)));
+      await commitOfflineSafe(deleteDoc(tenantDoc(tenantId, 'expenses', expense.id)));
     } catch (error) {
       setExpenses(prevExpenses);
       handleFirestoreError(error, OperationType.DELETE, `expenses/${expense.id}`);
@@ -1077,7 +1189,7 @@ function RestaurantApp() {
   const handleCallWaiter = async (table: DiningTable): Promise<void> => {
     try {
       await commitOfflineSafe(
-        updateDoc(doc(db, 'diningTables', table.id), {
+        updateDoc(tenantDoc(tenantId, 'diningTables', table.id), {
           status: 'bill',
           updatedAt: serverTimestamp(),
         })
@@ -1095,7 +1207,7 @@ function RestaurantApp() {
     );
     try {
       await commitOfflineSafe(
-        updateDoc(doc(db, 'diningTables', table.id), {
+        updateDoc(tenantDoc(tenantId, 'diningTables', table.id), {
           status: hasPending ? 'occupied' : 'free',
           updatedAt: serverTimestamp(),
         })
@@ -1122,9 +1234,7 @@ function RestaurantApp() {
       quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
     }));
     const subtotal = safeItems.reduce((s, i) => s + i.price * i.quantity, 0);
-    const safeTaxRate = Number.isFinite(settings.taxRate) ? settings.taxRate : 0;
-    const taxRate = safeTaxRate / 100;
-    const taxAmount = Number(((subtotal * taxRate) / (1 + taxRate)).toFixed(2));
+    const taxAmount = 0;
     const total = Number(Math.max(0, subtotal).toFixed(2));
 
     const newOrderDoc = {
@@ -1147,7 +1257,7 @@ function RestaurantApp() {
 
     try {
       const createBatch = writeBatch(db);
-      createBatch.set(doc(db, 'orders', orderId), newOrderDoc);
+      createBatch.set(tenantDoc(tenantId, 'orders', orderId), newOrderDoc);
       const stockDeltaByItem = new Map<string, number>();
       safeItems.forEach((it) => {
         stockDeltaByItem.set(it.menuItemId, (stockDeltaByItem.get(it.menuItemId) || 0) + it.quantity);
@@ -1156,7 +1266,7 @@ function RestaurantApp() {
         const menuDoc = menuItems.find((m) => m.id === menuItemId);
         if (menuDoc) {
           const nextStock = Math.max(0, menuDoc.stock - qty);
-          createBatch.update(doc(db, 'menuItems', menuDoc.id), {
+          createBatch.update(tenantDoc(tenantId, 'menuItems', menuDoc.id), {
             stock: nextStock,
             available: nextStock > 0 ? menuDoc.available : false,
             updatedAt: serverTimestamp(),
@@ -1184,7 +1294,7 @@ function RestaurantApp() {
     const nextStock = Math.max(0, item.stock + delta);
     try {
       await commitOfflineSafe(
-        updateDoc(doc(db, 'menuItems', item.id), {
+        updateDoc(tenantDoc(tenantId, 'menuItems', item.id), {
           stock: nextStock,
           available: nextStock > 0 ? item.available : false,
           updatedAt: serverTimestamp(),
@@ -1200,7 +1310,7 @@ function RestaurantApp() {
     const nextStock = nextAvailable && item.stock <= 0 ? 1 : item.stock;
     try {
       await commitOfflineSafe(
-        updateDoc(doc(db, 'menuItems', item.id), {
+        updateDoc(tenantDoc(tenantId, 'menuItems', item.id), {
           available: nextAvailable,
           stock: nextStock,
           updatedAt: serverTimestamp(),
@@ -1217,7 +1327,7 @@ function RestaurantApp() {
     let finalImageUrl = payload.imageUrl?.trim() || undefined;
 
     if (payload.uploadedImage && imageId) {
-      setCachedDishImage(imageId, payload.uploadedImage.dataUrl);
+      setCachedDishImage(imageId, payload.uploadedImage.dataUrl, tenantId);
       finalImageUrl = makeDishImageRef(imageId);
     }
 
@@ -1246,17 +1356,17 @@ function RestaurantApp() {
       ) {
         const oldImgId = extractDishImageId(previousItem.imageUrl);
         if (oldImgId && oldImgId !== imageId) {
-          batch.delete(doc(db, 'menuImages', oldImgId));
+          batch.delete(tenantDoc(tenantId, 'menuImages', oldImgId));
         }
       }
       if (payload.uploadedImage && imageId) {
-        batch.set(doc(db, 'menuImages', imageId), {
+        batch.set(tenantDoc(tenantId, 'menuImages', imageId), {
           dataUrl: payload.uploadedImage.dataUrl,
           mimeType: payload.uploadedImage.mimeType,
           updatedAt: serverTimestamp(),
         });
       }
-      batch.set(doc(db, 'menuItems', itemId), docObj);
+      batch.set(tenantDoc(tenantId, 'menuItems', itemId), docObj);
       await commitOfflineSafe(batch.commit());
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `menuItems/${itemId}`);
@@ -1266,10 +1376,10 @@ function RestaurantApp() {
   const handleDeleteMenuItem = async (item: MenuItem): Promise<void> => {
     try {
       const batch = writeBatch(db);
-      batch.delete(doc(db, 'menuItems', item.id));
+      batch.delete(tenantDoc(tenantId, 'menuItems', item.id));
       if (item.imageUrl && isDishImageRef(item.imageUrl)) {
         const oldImgId = extractDishImageId(item.imageUrl);
-        if (oldImgId) batch.delete(doc(db, 'menuImages', oldImgId));
+        if (oldImgId) batch.delete(tenantDoc(tenantId, 'menuImages', oldImgId));
       }
       await commitOfflineSafe(batch.commit());
     } catch (error) {
@@ -1282,7 +1392,7 @@ function RestaurantApp() {
     const existingTable = tables.find((t) => t.id === id);
     try {
       await commitOfflineSafe(
-        setDoc(doc(db, 'diningTables', id), {
+        setDoc(tenantDoc(tenantId, 'diningTables', id), {
           number: payload.number,
           name: payload.name.slice(0, 40),
           zone: payload.zone,
@@ -1300,7 +1410,7 @@ function RestaurantApp() {
 
   const handleDeleteTable = async (table: DiningTable): Promise<void> => {
     try {
-      await commitOfflineSafe(deleteDoc(doc(db, 'diningTables', table.id)));
+      await commitOfflineSafe(deleteDoc(tenantDoc(tenantId, 'diningTables', table.id)));
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `diningTables/${table.id}`);
     }
@@ -1310,10 +1420,10 @@ function RestaurantApp() {
     const merged = { ...settings, ...patch };
     try {
       await commitOfflineSafe(
-        setDoc(doc(db, 'settings', 'main'), {
+        setDoc(tenantDoc(tenantId, 'settings', 'main'), {
           restaurantName: (merged.restaurantName || 'Mon Restaurant').slice(0, 80),
           address: (merged.address || '').slice(0, 160),
-          taxRate: Number.isFinite(merged.taxRate) ? merged.taxRate : 0,
+          taxRate: 0,
           currency: merged.currency || 'XOF',
           wifiName: (merged.wifiName || '').slice(0, 60),
           soundAlerts: Boolean(merged.soundAlerts),
@@ -1332,14 +1442,168 @@ function RestaurantApp() {
     setView('menu');
   };
 
+  const handleOpenSuperAdmin = () => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('resto');
+      url.searchParams.delete('r');
+      url.searchParams.delete('menu');
+      url.searchParams.delete('caisse');
+      url.searchParams.delete('admin');
+      url.searchParams.delete('table');
+      url.searchParams.delete('t');
+      url.searchParams.delete('name');
+      url.searchParams.set('superadmin', '1');
+      window.history.pushState({}, '', `${url.pathname}?${url.searchParams.toString()}`);
+    }
+    setSuperAdminMode(true);
+  };
+
+  const handleCloseSuperAdmin = () => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('superadmin');
+      const qs = url.searchParams.toString();
+      window.history.pushState({}, '', qs ? `${url.pathname}?${qs}` : url.pathname);
+    }
+    setSuperAdminMode(false);
+  };
+
+  const handleOpenRestaurant = (slug: string | null) => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('superadmin');
+      url.searchParams.delete('menu');
+      url.searchParams.delete('table');
+      url.searchParams.delete('t');
+      url.searchParams.delete('name');
+      url.searchParams.delete('r');
+      if (slug) {
+        url.searchParams.set('resto', slug);
+      } else {
+        url.searchParams.delete('resto');
+      }
+      url.searchParams.set('caisse', '1');
+      const qs = url.searchParams.toString();
+      window.history.pushState({}, '', qs ? `/?${qs}` : '/');
+    }
+    const isChangingTenant = slug !== prevTenantRef.current;
+    setSuperAdminMode(false);
+    setTenantId(slug);
+    setIsQrEntry(false);
+    setGuestTableId(null);
+    setGuestTableName(null);
+    if (isChangingTenant || !staffUnlockedRef.current) {
+      setView('cashier');
+      setShowPasscodeModal(true);
+    }
+  };
+
+  const handleReturnToMainApp = () => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+    }
+    setSuperAdminMode(false);
+    setTenantId(null);
+    setIsQrEntry(false);
+    setGuestTableId(null);
+    setGuestTableName(null);
+    setView('cashier');
+  };
+
   const activeView: AppView =
     staffRole === 'cashier' ? 'cashier' : view === 'menu' ? 'menu' : 'admin';
+
+  // SUPER ADMIN CONSOLE
+  if (superAdminMode) {
+    return (
+      <SuperAdminView
+        onBack={handleCloseSuperAdmin}
+        onOpenRestaurant={handleOpenRestaurant}
+      />
+    );
+  }
+
+  // TENANT STATUS GATES (isolated restaurants only; root restaurant skips this)
+  if (tenantId && tenantStatus === 'loading') {
+    return (
+      <div className="min-h-screen bg-[#F4F7F5] flex items-center justify-center p-4">
+        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-6 max-w-sm w-full text-center shadow-sm space-y-3">
+          <Loader2 className="w-7 h-7 text-[#059669] animate-spin mx-auto" />
+          <p className="text-sm font-semibold text-[#1E293B]">Chargement du restaurant...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (tenantId && (tenantStatus === 'not_found' || tenantStatus === 'error')) {
+    const isNetErr = tenantStatus === 'error';
+    return (
+      <div className="min-h-screen bg-[#F4F7F5] flex items-center justify-center p-4">
+        <div className="bg-white border border-[#E2E8F0] rounded-3xl p-6 max-w-sm w-full text-center shadow-sm space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-[#ECFDF5] border border-[#A7F3D0] flex items-center justify-center mx-auto">
+            <Store className="w-6 h-6 text-[#059669]" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="font-display text-xl font-bold text-[#0F172A]">
+              {isNetErr ? 'Connexion impossible' : 'Restaurant introuvable'}
+            </h1>
+            <p className="text-sm text-[#64748B]">
+              {isNetErr
+                ? 'Vérifiez votre connexion internet puis réessayez.'
+                : 'Vérifiez le lien ou le QR code de ce restaurant.'}
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                void reconnectFirestore();
+                setMenuRetryTick((t) => t + 1);
+              }}
+              className="h-10 px-4 rounded-xl border border-[#CBD5E1] bg-white text-sm font-semibold text-[#1E293B]"
+            >
+              Réessayer
+            </button>
+            <button
+              type="button"
+              onClick={handleReturnToMainApp}
+              className="h-10 px-4 rounded-xl bg-[#059669] text-white text-sm font-semibold"
+            >
+              Accueil
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (tenantId && tenantStatus === 'suspended') {
+    return (
+      <div className="min-h-screen bg-[#F4F7F5] flex items-center justify-center p-4">
+        <div className="bg-white border border-[#FDE68A] rounded-3xl p-6 max-w-sm w-full text-center shadow-sm space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6 text-[#D97706]" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="font-display text-xl font-bold text-[#0F172A]">
+              {tenantDisplayName || 'Restaurant'} suspendu
+            </h1>
+            <p className="text-sm text-[#64748B]">
+              L’accès à cet espace est temporairement désactivé. Contactez l’administrateur de la plateforme.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // PUBLIC GUEST MENU (QR Table scan)
   if (!staffUnlocked) {
     return (
-      <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
-        <OfflineBanner />
+      <TenantProvider tenantId={tenantId}>
+        <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
+          <OfflineBanner />
 
         {!isQrEntry && (
           <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E2E8F0]">
@@ -1405,6 +1669,8 @@ function RestaurantApp() {
         {showPasscodeModal && (
           <PasscodeModal
             cashiers={cashiers}
+            syncedHashes={syncedRoleHashes}
+            loadingConfig={Boolean(tenantId) && !appConfigLoaded && !syncedRoleHashes.admin}
             onClose={() => setShowPasscodeModal(false)}
             onSuccess={(role, cashierName) => {
               setStaffRole(role);
@@ -1416,11 +1682,13 @@ function RestaurantApp() {
           />
         )}
       </div>
+      </TenantProvider>
     );
   }
 
   // AUTHENTICATED STAFF / ADMIN
   return (
+    <TenantProvider tenantId={tenantId}>
     <div className="min-h-screen bg-[#F4F7F5] flex flex-col">
       <OfflineBanner />
 
@@ -1649,6 +1917,7 @@ function RestaurantApp() {
             onUpdateCashier={handleUpdateCashier}
             onDeleteCashier={handleDeleteCashier}
             onViewReceipt={(invoice, order) => setReceiptView({ invoice, order })}
+            onOpenSuperAdmin={!tenantId ? handleOpenSuperAdmin : undefined}
           />
         )}
       </main>
@@ -1662,6 +1931,7 @@ function RestaurantApp() {
         />
       )}
     </div>
+    </TenantProvider>
   );
 }
 

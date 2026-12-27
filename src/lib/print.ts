@@ -38,13 +38,6 @@ export function buildReceiptHtml(params: {
         </div>`
       : '';
 
-  const taxHtml =
-    settings.taxRate > 0 && invoice.taxAmount > 0
-      ? `<div class="row muted">
-          <span>TVA (${escapeHtml(settings.taxRate)}%)</span>
-          <span class="amount">${escapeHtml(formatMoney(invoice.taxAmount, currency))}</span>
-        </div>`
-      : '';
 
   const discountHtml =
     invoice.discount > 0
@@ -69,7 +62,6 @@ export function buildReceiptHtml(params: {
       </div>
       ${itemsHtml}
       <div class="section">
-        ${taxHtml}
         ${discountHtml}
         <div class="row total dashed-top">
           <span>TOTAL</span>
@@ -136,14 +128,6 @@ export function buildRapportZHtml(params: {
           <span>Annulées (${escapeHtml(summary.cancelledCount)})</span>
           <span class="amount">${escapeHtml(formatMoney(summary.cancelledTotal, currency))}</span>
         </div>
-        ${
-          settings.taxRate > 0 && summary.totalTax > 0
-            ? `<div class="row muted">
-                <span>TVA (${escapeHtml(settings.taxRate)}%)</span>
-                <span class="amount">${escapeHtml(formatMoney(summary.totalTax, currency))}</span>
-              </div>`
-            : ''
-        }
         ${
           summary.totalDiscount > 0
             ? `<div class="row muted">
@@ -507,7 +491,6 @@ export function downloadReceiptPng(params: {
       y += 20; // dashed divider
     }
 
-    if (settings.taxRate > 0 && invoice.taxAmount > 0) y += 28;
     if (invoice.discount > 0) y += 28;
     y += 58; // TOTAL line + top divider
     y += 32; // Paiement
@@ -586,14 +569,6 @@ export function downloadReceiptPng(params: {
     }
 
     ctx.font = '20px "IBM Plex Mono", ui-monospace, monospace';
-    if (settings.taxRate > 0 && invoice.taxAmount > 0) {
-      ctx.fillStyle = '#64748B';
-      ctx.textAlign = 'left';
-      ctx.fillText(`TVA (${settings.taxRate}%)`, padX, cy);
-      ctx.textAlign = 'right';
-      ctx.fillText(formatMoney(invoice.taxAmount, currency), width - padX, cy);
-      cy += 28;
-    }
     if (invoice.discount > 0) {
       ctx.fillStyle = '#059669';
       ctx.textAlign = 'left';

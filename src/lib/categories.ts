@@ -1,4 +1,5 @@
 import type { BaseMenuCategory, MenuItem } from '../types';
+import { tenantStorageKey } from './tenant';
 
 export interface CategoryItem {
   id: string;
@@ -52,10 +53,10 @@ export function slugifyCategoryId(label: string): string {
   return `cat_${slug || Date.now()}`;
 }
 
-export function loadCategories(): CategoryItem[] {
+export function loadCategories(tenantId?: string | null): CategoryItem[] {
   try {
     if (typeof window === 'undefined') return DEFAULT_CATEGORIES;
-    const raw = window.localStorage.getItem(CATEGORIES_STORAGE_KEY);
+    const raw = window.localStorage.getItem(tenantStorageKey(CATEGORIES_STORAGE_KEY, tenantId));
     if (!raw) return DEFAULT_CATEGORIES;
     const parsed = JSON.parse(raw) as CategoryItem[];
     if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_CATEGORIES;
@@ -71,10 +72,13 @@ export function loadCategories(): CategoryItem[] {
   }
 }
 
-export function saveCategories(categories: CategoryItem[]): void {
+export function saveCategories(categories: CategoryItem[], tenantId?: string | null): void {
   try {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(categories));
+    window.localStorage.setItem(
+      tenantStorageKey(CATEGORIES_STORAGE_KEY, tenantId),
+      JSON.stringify(categories)
+    );
   } catch {
     // ignore storage quota errors
   }
