@@ -133,6 +133,12 @@ export const DishEditorModal: React.FC<DishEditorModalProps> = ({
     if (!onAddCategory) return;
     const clean = newCategoryDraft.trim().slice(0, 40);
     if (!clean) return;
+    const existing = categories.find((c) => c.label.toLowerCase() === clean.toLowerCase());
+    if (existing) {
+      setCategory(existing.label);
+      setNewCategoryDraft('');
+      return;
+    }
     const created: CategoryItem = {
       id: slugifyCategoryId(clean),
       label: clean,

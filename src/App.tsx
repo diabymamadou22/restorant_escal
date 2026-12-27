@@ -526,12 +526,23 @@ function RestaurantApp() {
       );
     };
 
+    let activeOrdersList: Order[] = [];
+    let finalizedOrdersList: Order[] = [];
+
+    const syncMergedOrders = () => {
+      const merged = new Map<string, Order>();
+      activeOrdersList.forEach((o) => merged.set(o.id, o));
+      // Finalized status is terminal in Firestore rules, so it takes precedence during transitions
+      finalizedOrdersList.forEach((o) => merged.set(o.id, o));
+      setOrders(Array.from(merged.values()));
+    };
+
     unsubscribers.push(
       onSnapshot(
         query(
           tenantCol(tenantId, 'orders'),
-          where('status', 'in', ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled']),
-          limit(160)
+          where('status', 'in', ['new', 'preparing', 'ready', 'served']),
+          limit(200)
         ),
         (snap) => {
           const list = snap.docs.map((d) => {
@@ -566,7 +577,8 @@ function RestaurantApp() {
           }
           knownOrderIdsRef.current = new Set(list.map((o) => o.id));
           ordersHydratedRef.current = true;
-          setOrders(list);
+          activeOrdersList = list;
+          syncMergedOrders();
           setSyncError(null);
         },
         (err) => logListenerError(err, 'orders')
@@ -575,7 +587,27 @@ function RestaurantApp() {
 
     unsubscribers.push(
       onSnapshot(
-        query(tenantCol(tenantId, 'invoices'), where('total', '>=', 0), limit(160)),
+        query(
+          tenantCol(tenantId, 'orders'),
+          where('status', 'in', ['paid', 'cancelled']),
+          limit(500)
+        ),
+        (snap) => {
+          finalizedOrdersList = snap.docs.map((d) => {
+            const raw = d.data() as Omit<Order, 'id'>;
+            const createdAt = raw.createdAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+            const updatedAt = raw.updatedAt ?? (d.metadata.hasPendingWrites ? new Date() : null);
+            return { id: d.id, ...raw, createdAt, updatedAt };
+          });
+          syncMergedOrders();
+        },
+        (err) => logListenerError(err, 'orders')
+      )
+    );
+
+    unsubscribers.push(
+      onSnapshot(
+        query(tenantCol(tenantId, 'invoices'), where('total', '>=', 0), limit(500)),
         (snap) => {
           const list = snap.docs.map((d) => {
             const raw = d.data() as Omit<Invoice, 'id'>;
@@ -592,7 +624,7 @@ function RestaurantApp() {
     if (isAdmin) {
       unsubscribers.push(
         onSnapshot(
-          query(tenantCol(tenantId, 'expenses'), where('amount', '>=', 0), limit(300)),
+          query(tenantCol(tenantId, 'expenses'), where('amount', '>=', 0), limit(500)),
           (snap) => {
             const list = snap.docs.map((d) => {
               const raw = d.data() as Omit<Expense, 'id'>;
@@ -1256,6 +1288,7 @@ function RestaurantApp() {
       updatedAt: serverTimestamp(),
     };
 
+    let orderCreated = false;
     try {
       const createBatch = writeBatch(db);
       createBatch.set(tenantDoc(tenantId, 'orders', orderId), newOrderDoc);
@@ -1275,6 +1308,7 @@ function RestaurantApp() {
         }
       });
       await commitOfflineSafe(createBatch.commit());
+      orderCreated = true;
 
       const orderObj: Order = {
         id: orderId,
@@ -1283,10 +1317,19 @@ function RestaurantApp() {
         updatedAt: new Date(),
       };
       const invoice = await handleMarkDeliveredAndPaid(orderObj, undefined, payload.paymentMethod);
-      if (!invoice) throw new Error("La vente n'a pas pu être finalisée.");
+      if (!invoice) {
+        throw new Error(`Commande ${orderNumber} créée, mais le reçu n'a pas pu être généré.`);
+      }
       return { invoice, order: { ...orderObj, status: 'paid' } };
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `orders/${orderId}`);
+      if (orderCreated) {
+        console.error('Counter sale invoice finalization error:', error);
+        throw new Error(
+          `Commande ${orderNumber} enregistrée, mais l'encaissement a échoué. Encaissez-la depuis la file d'attente.`
+        );
+      }
+      console.error('Counter sale create error:', error);
+      throw new Error("Impossible d'enregistrer cette vente. Vérifiez votre connexion et réessayez.");
     }
   };
 
@@ -1776,6 +1819,10 @@ function RestaurantApp() {
                 setReceiptView(null);
                 setNewOrderAlert(null);
                 setWaiterCallAlert(null);
+                if (!isQrEntry) {
+                  setGuestTableId(null);
+                  setGuestTableName(null);
+                }
               }}
               className="h-8 w-8 rounded-full border border-[#E2E8F0] bg-white flex items-center justify-center text-[#64748B] hover:text-[#1E293B]"
               aria-label="Verrouiller"

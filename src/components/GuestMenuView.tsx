@@ -97,6 +97,7 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
   const [orderError, setOrderError] = useState<string | null>(null);
   const [callingWaiter, setCallingWaiter] = useState(false);
   const [waiterCooldown, setWaiterCooldown] = useState(0);
+  const [waiterError, setWaiterError] = useState<string | null>(null);
   const tenantId = useTenantId();
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(() =>
     typeof window !== 'undefined' ? readTrackedOrderId(tenantId) : null
@@ -121,6 +122,8 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
       tenantDoc(tenantId, 'orders', trackedOrderId),
       (snap) => {
         if (!snap.exists()) {
+          saveTrackedOrderId(null, tenantId);
+          setTrackedOrderId(null);
           setTrackedOrder(null);
           return;
         }
@@ -377,6 +380,18 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
         </div>
       )}
 
+      {waiterError && (
+        <div
+          role="alert"
+          className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 text-xs font-semibold"
+        >
+          <span className="truncate">{waiterError}</span>
+          <button type="button" onClick={() => setWaiterError(null)} className="shrink-0" aria-label="Fermer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Compact menu toolbar */}
       <div className="bg-white rounded-2xl border border-[#E2E8F0] p-2 sm:p-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -390,12 +405,13 @@ export const GuestMenuView: React.FC<GuestMenuViewProps> = ({
                 disabled={callingWaiter || waiterCooldown > 0}
                 onClick={async () => {
                   setCallingWaiter(true);
+                  setWaiterError(null);
                   try {
                     await onCallWaiter(selectedTable);
                     setWaiterCooldown(30);
                     setSentNotice(`Serveur appelé (${selectedTable.name})`);
                   } catch {
-                    // ignore
+                    setWaiterError("Impossible d'appeler le serveur. Vérifiez votre connexion.");
                   } finally {
                     setCallingWaiter(false);
                   }

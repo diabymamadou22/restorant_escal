@@ -133,6 +133,7 @@ export const RapportZModal: React.FC<RapportZModalProps> = ({
   };
 
   const handlePrint = () => {
+    setPrintNotice(null);
     const dayLabel = formatDateKeyFr(selectedDay);
     const html = buildRapportZHtml({
       settings,
@@ -140,8 +141,10 @@ export const RapportZModal: React.FC<RapportZModalProps> = ({
       currency,
       summary,
     });
+    let blockedFired = false;
     const ok = printHtmlDocument(`Rapport Z ${dayLabel}`, html, format, {
       onBlocked: (reason) => {
+        blockedFired = true;
         setPrintNotice(
           reason === 'sandbox'
             ? "Impression bloquée dans cet aperçu. Ouvrez dans votre navigateur (Vercel) ou envoyez par WhatsApp."
@@ -149,10 +152,8 @@ export const RapportZModal: React.FC<RapportZModalProps> = ({
         );
       },
     });
-    if (!ok) {
+    if (!ok && !blockedFired) {
       setPrintNotice("Impression bloquée sur cet appareil. Utilisez WhatsApp ou Copier.");
-    } else {
-      setPrintNotice(null);
     }
   };
 

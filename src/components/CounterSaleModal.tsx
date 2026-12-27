@@ -109,7 +109,14 @@ export const CounterSaleModal: React.FC<CounterSaleModalProps> = ({
   };
 
   const handlePayNow = async (method: PaidMethod) => {
-    if (cartItems.length === 0 || busyMethod) return;
+    if (busyMethod) return;
+    if (cartItems.length === 0) {
+      if (cart.size > 0) {
+        setCart(new Map());
+        setError('Stock épuisé pour ces plats.');
+      }
+      return;
+    }
     setError(null);
     setBusyMethod(method);
     try {

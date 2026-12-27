@@ -105,6 +105,13 @@ export function buildSalesCsv(params: {
         ? order.items.map((item) => `${item.quantity}x ${item.name}`).join(' | ')
         : '';
 
+    const rawIssuer = String(inv.issuedBy || '').trim();
+    const formattedIssuer = rawIssuer.startsWith('cashier:')
+      ? rawIssuer.slice('cashier:'.length).trim()
+      : rawIssuer === 'staff-passcode'
+        ? 'Admin / Équipe'
+        : rawIssuer;
+
     const cells = [
       escapeCsvText(inv.invoiceNumber),
       escapeCsvText(dateStr),
@@ -118,7 +125,7 @@ export function buildSalesCsv(params: {
       formatCsvNumber(inv.total ?? 0, currency),
       escapeCsvText(currency === 'XOF' ? 'CFA' : currency),
       escapeCsvText(PAYMENT_LABELS[inv.paymentMethod] || inv.paymentMethod),
-      escapeCsvText(inv.issuedBy || ''),
+      escapeCsvText(formattedIssuer),
     ];
     return cells.join(CSV_DELIMITER);
   });

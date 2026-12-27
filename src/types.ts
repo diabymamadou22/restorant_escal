@@ -138,8 +138,12 @@ export interface RestaurantRecord {
   slug: string;
   currency: CurrencyCode;
   active: boolean;
+  archived?: boolean;
   address?: string;
   wifiName?: string;
+  ownerPhone?: string;
+  monthlyFee?: number;
+  nextBillingDate?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

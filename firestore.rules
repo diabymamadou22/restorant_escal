@@ -361,13 +361,17 @@ service cloud.firestore {
 
     function isValidRestaurant(data) {
       return data.keys().hasAll(['name', 'slug', 'currency', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'slug', 'currency', 'active', 'address', 'wifiName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'slug', 'currency', 'active', 'archived', 'address', 'wifiName', 'ownerPhone', 'monthlyFee', 'nextBillingDate', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.slug is string && isValidRestaurantId(data.slug)
         && data.currency in ['EUR', 'USD', 'CHF', 'XOF']
         && data.active is bool
+        && (!('archived' in data) || data.archived is bool)
         && isOptionalString(data, 'address', 160)
         && isOptionalString(data, 'wifiName', 60)
+        && isOptionalString(data, 'ownerPhone', 30)
+        && (!('monthlyFee' in data) || (data.monthlyFee is number && data.monthlyFee >= 0 && data.monthlyFee <= 100000000))
+        && (!('nextBillingDate' in data) || (data.nextBillingDate is string && (data.nextBillingDate.size() == 0 || (data.nextBillingDate.size() == 10 && data.nextBillingDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')))))
         && isValidTimestamp(data.createdAt)
         && isValidTimestamp(data.updatedAt);
     }
@@ -402,8 +406,8 @@ service cloud.firestore {
         && incoming().slug == existing().slug
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'currency', 'active', 'address', 'wifiName', 'updatedAt']);
-      allow delete: if false;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'currency', 'active', 'archived', 'address', 'wifiName', 'ownerPhone', 'monthlyFee', 'nextBillingDate', 'updatedAt']);
+      allow delete: if isValidRestaurantId(restaurantId);
 
       match /menuItems/{itemId} {
         allow get: if isValidRestaurantId(restaurantId) && isValidId(itemId);
@@ -413,7 +417,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && tenantActive(restaurantId);
         allow delete: if isValidRestaurantId(restaurantId) && isValidId(itemId)
-          && tenantActive(restaurantId);
+          && tenantExists(restaurantId);
       }
 
       match /menuImages/{imageId} {
@@ -424,7 +428,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && tenantActive(restaurantId);
         allow delete: if isValidRestaurantId(restaurantId) && isValidId(imageId)
-          && tenantActive(restaurantId);
+          && tenantExists(restaurantId);
       }
 
       match /diningTables/{tableId} {
@@ -435,7 +439,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && tenantActive(restaurantId);
         allow delete: if isValidRestaurantId(restaurantId) && isValidId(tableId)
-          && tenantActive(restaurantId);
+          && tenantExists(restaurantId);
       }
 
       match /orders/{orderId} {
@@ -460,7 +464,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['items', 'subtotal', 'taxAmount', 'discount', 'total', 'notes', 'updatedAt'])
           );
         allow delete: if isValidRestaurantId(restaurantId) && isValidId(orderId)
-          && existing().status in ['paid', 'cancelled']
+          && existing().status in ['new', 'preparing', 'ready', 'served', 'paid', 'cancelled']
           && tenantExists(restaurantId);
       }
 
@@ -513,7 +517,8 @@ service cloud.firestore {
             (settingId != 'app_config' && isValidSettings(incoming()))
           )
           && tenantExists(restaurantId);
-        allow delete: if false;
+        allow delete: if isValidRestaurantId(restaurantId) && isValidId(settingId)
+          && tenantExists(restaurantId);
       }
     }
   }

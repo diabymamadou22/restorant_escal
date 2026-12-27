@@ -229,7 +229,9 @@ export const CashierView: React.FC<CashierViewProps> = ({
   const handleSelectTable = (table: DiningTable) => {
     const ord = pendingByTableId.get(table.id);
     if (table.status === 'bill' && onDismissWaiterCall) {
-      void onDismissWaiterCall(table);
+      void onDismissWaiterCall(table).catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : "Impossible d'effacer l'appel serveur.");
+      });
     }
     if (!ord) return;
     setSelectedOrderId(ord.id);

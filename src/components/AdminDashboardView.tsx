@@ -184,7 +184,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingDish, setEditingDish] = useState<MenuItem | null>(null);
   const [confirmDeleteDishId, setConfirmDeleteDishId] = useState<string | null>(null);
-  const [dishNotice, setDishNotice] = useState<string | null>(null);
+  const [dishNotice, setDishNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [quickName, setQuickName] = useState('');
   const [quickPrice, setQuickPrice] = useState('');
   const [quickCategory, setQuickCategory] = useState('');
@@ -425,13 +425,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     await onSaveMenuItem(payload);
     setEditorOpen(false);
     setEditingDish(null);
-    setDishNotice('Plat enregistré.');
+    setDishNotice({ type: 'ok', text: 'Plat enregistré.' });
   };
 
   const handleDishDelete = async (item: MenuItem) => {
     await onDeleteMenuItem(item);
     setConfirmDeleteDishId(null);
-    setDishNotice(`« ${item.name} » supprimé.`);
+    setDishNotice({ type: 'ok', text: `« ${item.name} » supprimé.` });
   };
 
   const handleQuickAddDish = async (e: React.FormEvent) => {
@@ -458,9 +458,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       });
       setQuickName('');
       setQuickPrice('');
-      setDishNotice(`« ${cleanName} » ajouté.`);
+      setDishNotice({ type: 'ok', text: `« ${cleanName} » ajouté.` });
     } catch (err) {
-      setDishNotice(err instanceof Error ? err.message : "Erreur d'ajout.");
+      setDishNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : "Erreur d'ajout.",
+      });
     } finally {
       setQuickSaving(false);
     }
@@ -1194,8 +1197,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </form>
 
             {dishNotice && (
-              <div className="bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-medium px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2">
-                <span>{dishNotice}</span>
+              <div
+                role={dishNotice.type === 'err' ? 'alert' : 'status'}
+                className={`text-xs font-medium px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 border ${
+                  dishNotice.type === 'err'
+                    ? 'bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]'
+                    : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                }`}
+              >
+                <span>{dishNotice.text}</span>
                 <button type="button" onClick={() => setDishNotice(null)} className="underline font-semibold">
                   OK
                 </button>
